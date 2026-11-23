@@ -78,8 +78,29 @@ rewrites finish do workers compare complete source/portable fingerprints. Receip
 retain the declared descriptor order regardless of completion order; every check
 must pass before the completion manifest is written. Verification uses the same
 ordered workers for its complete scientific checks. Worker failure stops the batch
-and reaps its children. Scientific algorithms, fixed read boundaries, all-value
-hashes, clocks and receipt formats remain unchanged.
+and reaps its children.
+
+### High-pass spatial view fingerprints
+
+The lazy `highpass_spatial` preprocessing visualization view evaluates an
+interpolation matrix multiply whenever a worker reads its samples. OpenBLAS can
+select different kernels on different CPUs. In a full KS4 restart the original
+graph and weights matched, but SkylakeX and Haswell rounded the multiply
+differently before SpikeInterface cast the result to the recording dtype. The
+saved fingerprint then failed on a different CPU host. Replaying all 6,001,000
+frames with Haswell reproduced the original raw, scaled and timestamp hashes.
+
+Assembly and verification evaluate only that view's fingerprint in an isolated
+interpreter. The worker starts with OpenBLAS Haswell and one BLAS thread,
+requires Linux x86-64 with AVX, AVX2 and FMA, and checks the active BLAS pools
+before reading the graph. The kernel setting is local to that interpreter.
+New manifests with the view record `spatial_fingerprint_runtime` in their
+content digest. Earlier manifests can pass only when the full fingerprints and
+dependency bindings match exactly. Preserve earlier producer provenance and
+use the original reader for historical bundles with incompatible fingerprints.
+
+The [OpenBLAS runtime variables](https://github.com/OpenMathLib/OpenBLAS/blob/develop/docs/runtime_variables.md)
+describe kernel selection at library startup.
 
 The specification has these fields:
 

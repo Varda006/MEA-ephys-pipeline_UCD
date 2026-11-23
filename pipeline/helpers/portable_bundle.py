@@ -7,6 +7,7 @@ extractor graphs have their filesystem references rewritten.
 """
 import argparse
 import base64
+from contextlib import redirect_stdout
 from copy import deepcopy
 import hashlib
 import json
@@ -14,8 +15,10 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import pickle
+import platform
 import re
 import shutil
+import subprocess
 import sys
 import uuid
 
@@ -29,6 +32,10 @@ STAGES = {"nwb", "prepared", "sorted", "analyzed", "reported", "exported"}
 FORMATS = {"extractor_json", "extractor_pickle", "analyzer_zarr"}
 SERIALIZATION_SUFFIXES = {".json", ".pkl", ".pickle"}
 FILE_KEYS = {"file_path", "file_paths", "folder_path", "folder_metadata"}
+SPATIAL_FINGERPRINT_RUNTIME = {"openblas_coretype": "Haswell", "blas_threads": 1}
+THREAD_ENV = ("CO_CPUS", "N_JOBS_EXT", "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+              "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS",
+              "BLIS_NUM_THREADS")
 
 
 class BundleError(ValueError):
@@ -57,9 +64,7 @@ def _limit_validation_threads():
     global _VALIDATION_THREAD_LIMIT
     if _VALIDATION_THREAD_LIMIT is not None:
         return
-    for name in ("CO_CPUS", "N_JOBS_EXT", "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS",
-                 "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS",
-                 "BLIS_NUM_THREADS"):
+    for name in THREAD_ENV:
         os.environ[name] = "1"
     # A caller's main module may already have imported scientific libraries when
     # spawn imports it. Limit those pools too; leave the parent's pools untouched.
@@ -549,7 +554,70 @@ def sorting_identity(sorting):
             "spike_vector_order": SORTING_VECTOR_ORDER, "spike_trains": trains}
 
 
+def _is_spatial_view(descriptor):
+    return (Path(descriptor["path"]).name.startswith("preprocessedviz_")
+            and descriptor.get("pointer", [])[1:] == ["timeseries", "proc", "highpass_spatial"])
+
+
+def _require_spatial_cpu():
+    message = "Spatial fingerprint requires Linux x86-64 with AVX, AVX2 and FMA for OpenBLAS Haswell"
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        raise BundleError(message)
+    try:
+        cpu_info = Path("/proc/cpuinfo").read_text()
+    except OSError as error:
+        raise BundleError(message) from error
+    fields = (line.partition(":") for line in cpu_info.splitlines())
+    flags = [value.split() for key, separator, value in fields if separator and key.strip() == "flags"]
+    if not flags or not all({"avx", "avx2", "fma"}.issubset(cpu) for cpu in flags):
+        raise BundleError(message)
+
+
+def _spatial_fingerprint_child():
+    request = json.load(sys.stdin)
+    with redirect_stdout(sys.stderr):
+        # Load the same NumPy/SciPy libraries used by the extractor before
+        # checking their actual selected kernel and thread count.
+        import scipy.linalg
+        from threadpoolctl import threadpool_info
+
+        _limit_validation_threads()
+        blas = [pool for pool in threadpool_info() if pool["user_api"] == "blas"]
+        targets = [(pool["internal_api"], pool.get("architecture"), pool["num_threads"]) for pool in blas]
+        runtime = SPATIAL_FINGERPRINT_RUNTIME
+        expected = ("openblas", runtime["openblas_coretype"], runtime["blas_threads"])
+        if not targets or any(target != expected for target in targets):
+            raise BundleError(f"Spatial fingerprint requires {expected}; active BLAS pools: {targets}")
+        versions = ", ".join(str(pool["version"]) for pool in blas)
+        print(f"Spatial fingerprint: OpenBLAS Haswell, 1 thread, library versions {versions}")
+        result = _fingerprint(request["descriptor"], Path(request["root"]), request["portable"])
+    json.dump(result, sys.stdout, allow_nan=False)
+
+
 def fingerprint(descriptor, root, portable=False):
+    if not _is_spatial_view(descriptor):
+        return _fingerprint(descriptor, root, portable)
+    # This lazy view evaluates an interpolation matmul when read. Different
+    # OpenBLAS CPU kernels can change samples before the integer cast. Use a
+    # fresh interpreter so core selection precedes NumPy/SciPy initialization,
+    # without changing the kernel in the caller or for other recording views.
+    _require_spatial_cpu()
+    environment = {**os.environ, **dict.fromkeys(THREAD_ENV, "1"),
+                   "NUMBA_NUM_THREADS": "1", "OPENBLAS_DEFAULT_NUM_THREADS": "1",
+                   "OPENBLAS_CORETYPE": SPATIAL_FINGERPRINT_RUNTIME["openblas_coretype"]}
+    request = {"descriptor": descriptor, "root": str(root), "portable": portable}
+    result = subprocess.run(
+        [sys.executable, str(Path(__file__).resolve()), "_spatial-fingerprint"],
+        input=json.dumps(request), env=environment, capture_output=True, text=True,
+    )
+    if result.returncode:
+        raise BundleError(f"Spatial fingerprint worker exited {result.returncode}: {result.stderr.strip()[-1500:]}")
+    if result.stderr:
+        sys.stderr.write(result.stderr)
+    return json.loads(result.stdout)
+
+
+def _fingerprint(descriptor, root, portable):
     import spikeinterface as si
 
     location = within(root, descriptor["path"]) if portable else Path(descriptor["source"])
@@ -774,6 +842,8 @@ def pack(spec, output, *, workers=1):
               "executable_bindings": [executable_binding(item, output) for item in descriptors],
               "original_serializations": original_serializations,
               "historical_provenance_paths": "Retained as evidence; not executable dependencies."}
+    if any(_is_spatial_view(item) for item in descriptors):
+        record["spatial_fingerprint_runtime"] = SPATIAL_FINGERPRINT_RUNTIME.copy()
     record["content_sha256"] = hashlib.sha256(encoded(record)).hexdigest()
     write_manifest(output / "bundle.json", record)
     return record
@@ -824,6 +894,10 @@ def verify_manifest(root):
 def verify_science(root, record, *, workers=1):
     """Check immutable producer receipts after stage metadata/policy preflight."""
     root = Path(root).resolve()
+    if "spatial_fingerprint_runtime" in record and (
+            encoded(record["spatial_fingerprint_runtime"]) != encoded(SPATIAL_FINGERPRINT_RUNTIME)
+            or not any(_is_spatial_view(item) for item in record["serializations"])):
+        raise BundleError("Unsupported spatial fingerprint runtime provenance")
     for identity in record["scientific_fingerprints"]:
         if "sorting" in identity and (identity["sorting"].get("spike_vector_order") != SORTING_VECTOR_ORDER
                                       or "spike_trains" not in identity["sorting"]):
@@ -865,4 +939,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["_spatial-fingerprint"]:
+        _spatial_fingerprint_child()
+    else:
+        main()

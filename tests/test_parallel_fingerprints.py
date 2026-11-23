@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 import h5py
 import numpy as np
@@ -152,6 +153,50 @@ class ParallelFingerprintTests(unittest.TestCase):
         with self.assertRaisesRegex(portable.BundleError, "scientific fingerprint mismatch"):
             portable.verify(output, workers=2)
         self.assertEqual(self.original_nwb_sha256, portable.sha256(self.nwb))
+
+    def test_spatial_runtime_is_scoped_and_legacy_receipts_still_require_exact_values(self):
+        visualizations = self.source / "preprocessedviz_fixture.json"
+        raw = NwbRecordingExtractor(
+            self.nwb, electrical_series_path="acquisition/ElectricalSeries",
+            load_time_vector=False, cache=False)
+        raw.set_dummy_probe_from_locations(np.c_[np.zeros(16), np.arange(16) * 17.5])
+        interpolated = preprocessing.interpolate_bad_channels(raw, ["ch3", "ch11"])
+        spatial = preprocessing.highpass_spatial_filter(interpolated, n_channel_pad=2)
+        raw_graph = raw.to_dict(recursive=True)
+        portable.write_serialization(visualizations, {
+            "fixture": {"drift": {"recording": raw_graph},
+                        "timeseries": {"full": {"raw": raw_graph},
+                                       "proc": {"highpass_spatial": spatial.to_dict(recursive=True)}}},
+        })
+        self.spec["serializations"].extend(
+            portable.capsule_serializations(self.source, Path("data"), self.source))
+        with patch.dict(os.environ, {"OPENBLAS_CORETYPE": "Nehalem"}):
+            output, record = self.pack("spatial", workers=2)
+            self.assertEqual("Nehalem", os.environ["OPENBLAS_CORETYPE"])
+            self.assertEqual({"openblas_coretype": "Haswell", "blas_threads": 1},
+                             record["spatial_fingerprint_runtime"])
+            self.assertTrue(portable.verify(output)["passed"])
+
+            with patch.object(portable.platform, "machine", return_value="aarch64"):
+                self.assertIn("recording", portable.fingerprint(self.spec["serializations"][0], output))
+                with self.assertRaisesRegex(portable.BundleError, "requires Linux x86-64"):
+                    portable.verify(output)
+
+            legacy = deepcopy(record)
+            del legacy["spatial_fingerprint_runtime"]
+            self.reseal_transport(output, legacy)
+            self.assertTrue(portable.verify(output, workers=2)["passed"])
+            index = next(i for i, desc in enumerate(legacy["serializations"])
+                         if desc["pointer"][-1] == "highpass_spatial")
+            legacy["scientific_fingerprints"][index]["recording"]["segments"][0]["raw"]["sha256"] = "0" * 64
+            self.reseal_transport(output, legacy)
+            with self.assertRaisesRegex(portable.BundleError, "scientific fingerprint mismatch"):
+                portable.verify(output, workers=2)
+
+            record["spatial_fingerprint_runtime"]["openblas_coretype"] = "Nehalem"
+            self.reseal_transport(output, record)
+            with self.assertRaisesRegex(portable.BundleError, "spatial fingerprint runtime provenance"):
+                portable.verify(output)
 
     def test_parallel_verification_rejects_clock_corruption(self):
         output, record = self.pack("clock-corruption")

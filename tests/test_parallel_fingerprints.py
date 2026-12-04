@@ -140,6 +140,23 @@ class ParallelFingerprintTests(unittest.TestCase):
             portable.assert_local_extractor(graph, output / "data", output)
         self.assertTrue(portable.verify(output, workers=2)["passed"])
 
+    def test_shared_executable_dependencies_are_rehashed_once_per_pass(self):
+        output, record = self.pack("shared-dependencies")
+        source = output / "data/raw.nwb"
+        with patch.object(portable, "sha256", wraps=portable.sha256) as checks:
+            bindings = portable._executable_bindings(record["serializations"], output)
+        self.assertEqual(portable.encoded(bindings), portable.encoded(record["executable_bindings"]))
+        self.assertEqual(1, sum(call.args == (source,) for call in checks.call_args_list))
+
+        # Change stored NWB bytes outside the decoded science, then reseal only
+        # the transport inventory. The next pass must read the dependency again.
+        with h5py.File(source, "r+") as nwb:
+            nwb.attrs["transport_only_test"] = "changed bytes"
+        self.reseal_transport(output, record)
+        portable.verify_manifest(output)
+        with self.assertRaisesRegex(portable.BundleError, "executable binding mismatch"):
+            portable.verify(output)
+
     def test_parallel_verification_rejects_late_frame_corruption(self):
         output, record = self.pack("late-corruption")
         with h5py.File(output / "data/raw.nwb", "r+") as nwb:

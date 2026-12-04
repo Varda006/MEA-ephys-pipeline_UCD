@@ -246,7 +246,9 @@ module, version, kwargs, path mode and folder metadata. These bindings preserve
 selector types and dictionary order, normalize paths to logical locations under
 `data/`, and bind the complete bytes of every active file/directory dependency,
 including NWB headers. Verification checks them separately from the ordinary file
-inventory. Historical annotations remain provenance. A receiver resealing transport
+inventory. Each binding pass reads shared dependencies once per observed file
+identity, including files that are also listed under a directory dependency.
+A later pass reads them afresh. Historical annotations remain provenance. A receiver resealing transport
 checksums cannot make a changed recording, header or executable source match the
 original producer receipt. These local receipts are not signatures and do not
 replace independent scientific validation.

@@ -202,7 +202,20 @@ def within(root, value):
     return path
 
 
-def inventory(root):
+def _file_identity(path, observed=None):
+    metadata = path.stat()
+    if observed is None:
+        checksum = sha256(path)
+    else:
+        key = (path, metadata.st_dev, metadata.st_ino, metadata.st_size,
+               metadata.st_mtime_ns, metadata.st_ctime_ns)
+        if key not in observed:
+            observed[key] = sha256(path)
+        checksum = observed[key]
+    return {"bytes": metadata.st_size, "sha256": checksum}
+
+
+def inventory(root, *, observed=None):
     if root.is_symlink() or not root.is_dir():
         raise BundleError("Bundle inventory root must be a real directory")
     result = {}
@@ -210,7 +223,7 @@ def inventory(root):
         if path.is_symlink():
             raise BundleError(f"Bundle contains a symlink: {path.relative_to(root)}")
         if path.is_file():
-            result[path.relative_to(root).as_posix()] = {"bytes": path.stat().st_size, "sha256": sha256(path)}
+            result[path.relative_to(root).as_posix()] = _file_identity(path, observed)
     return result
 
 
@@ -476,7 +489,7 @@ def verify_executables(root, record):
         assert_local_extractor(value, base, root)
 
 
-def executable_binding(descriptor, root):
+def executable_binding(descriptor, root, *, observed=None):
     """Freeze active graph structure and complete dependencies in logical paths.
 
     Ordinary transport inventories may be resealed by a receiver. This separate
@@ -495,9 +508,9 @@ def executable_binding(descriptor, root):
         path = (base / item).resolve(strict=True)
         logical = path.relative_to(root.resolve()).as_posix()
         if path.is_dir():
-            identity = {"kind": "directory", "files": inventory(path)}
+            identity = {"kind": "directory", "files": inventory(path, observed=observed)}
         else:
-            identity = {"kind": "file", "bytes": path.stat().st_size, "sha256": sha256(path)}
+            identity = {"kind": "file", **_file_identity(path, observed)}
         dependencies[logical] = identity
         return {"bundle_path": logical}
 
@@ -525,6 +538,13 @@ def executable_binding(descriptor, root):
 
     graph = normalized(value)
     return {"graph": graph, "dependencies": dependencies}
+
+
+def _executable_bindings(descriptors, root):
+    # A recording may appear in several extractors and inside their directory
+    # dependencies. Share only hashes read during this binding pass.
+    observed = {}
+    return [executable_binding(item, root, observed=observed) for item in descriptors]
 
 
 def sorting_identity(sorting):
@@ -839,7 +859,7 @@ def pack(spec, output, *, workers=1):
               "files": payload_inventory, "bytes": sum(item["bytes"] for item in payload_inventory.values()),
               "serializations": [{key: value for key, value in item.items() if key not in {"source", "base", "producer_location"}}
                                  for item in descriptors], "scientific_fingerprints": science,
-              "executable_bindings": [executable_binding(item, output) for item in descriptors],
+              "executable_bindings": _executable_bindings(descriptors, output),
               "original_serializations": original_serializations,
               "historical_provenance_paths": "Retained as evidence; not executable dependencies."}
     if any(_is_spatial_view(item) for item in descriptors):
@@ -906,7 +926,7 @@ def verify_science(root, record, *, workers=1):
     identities = _fingerprints(record["serializations"], root, workers)
     if encoded(identities) != encoded(record["scientific_fingerprints"]):
         raise BundleError("Bundle scientific fingerprint mismatch")
-    bindings = [executable_binding(item, root) for item in record["serializations"]]
+    bindings = _executable_bindings(record["serializations"], root)
     if encoded(bindings) != encoded(record.get("executable_bindings")):
         raise BundleError("Bundle executable binding mismatch")
     return {"passed": True, "unit_id": record["unit_id"], "stage": record["stage"], "bytes": record["bytes"],

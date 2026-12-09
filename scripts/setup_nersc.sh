@@ -2,7 +2,7 @@
 set -euo pipefail
 
 echo "Loading NERSC Miniforge..."
-module load conda/Miniforge3-25.9.1-0
+module load conda
 
 source "$(conda info --base)/etc/profile.d/conda.sh"
 

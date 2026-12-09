@@ -1,3 +1,4 @@
+
 # MEA Electrophysiology Pipeline on NERSC
 
 This guide explains how to set up and run the modular MEA electrophysiology pipeline on NERSC Perlmutter.
@@ -6,7 +7,7 @@ This guide explains how to set up and run the modular MEA electrophysiology pipe
 
 | Route | Starting input | Workflow |
 |---|---|---|
-| [Route 1](#route-1-run-the-complete-pipeline) | NWB | Run all stages |
+| [Route 1](#route-1-run-the-complete-pipeline) | NWB | Run all scientific stages |
 | [Route 2](#route-2-run-individual-stages) | NWB or previous stage output | Run individual stages |
 | [Route 3](#route-3-maxwell-hdf5-conversion) | Maxwell HDF5 | Convert to NWB and run scientific stages |
 
@@ -23,9 +24,18 @@ You will need:
 - A CPU and/or GPU project allocation
 - Sufficient scratch storage for input data, intermediate files and results
 
-No manual installation of Docker, Java, Nextflow or scientific Python packages is required for the NWB workflows.
+No manual installation of Docker, Java, Nextflow or scientific Python packages is required.
 
-The pipeline uses Shifter to run containerized scientific processes.
+The pipeline uses the following container runtimes and Nextflow versions:
+
+| Workflow | Nextflow version | Container runtime |
+|---|---|---|
+| NWB scientific stages | 23.08.0-edge | Shifter |
+| Maxwell HDF5 conversion | 26.04.6 | Podman HPC |
+
+The required Nextflow versions and Podman HPC wrapper are installed automatically during setup.
+
+---
 
 ## 2. Initial setup
 
@@ -58,10 +68,33 @@ The setup script automatically:
 
 - Loads the NERSC Conda module
 - Initializes required Git submodules
-- Creates or updates the `env_ephys` environment
+- Creates or updates the Conda environment
 - Installs Python 3.11 and Java 17
-- Installs Nextflow 23.08.0-edge
-- Verifies the installed versions
+- Installs Nextflow 23.08.0-edge for scientific stages
+- Installs Nextflow 26.04.6 for Maxwell conversion
+- Creates the Podman HPC wrapper
+- Verifies installed software versions
+
+The default Conda environment is `env_ephys`.
+
+To create a separate environment instead:
+
+```bash
+CONDA_ENV=env_ephys_custom bash scripts/setup_nersc.sh
+```
+
+If using a custom environment, update `CONDA_ENV` in `run_config.env` to match.
+
+The installed workflow tools are organized as follows:
+
+```text
+.tools/
+├── nextflow
+├── nextflow26/
+│   └── nextflow
+└── bin/
+    └── podman
+```
 
 ### Step 4: Configure your project
 
@@ -88,8 +121,9 @@ export UNIT_ID="recording_01"
 | NERSC_GPU_ACCOUNT | Your GPU allocation |
 | PROJECT_DIR | Directory containing data and results |
 | UNIT_ID | Unique identifier for your recording |
+| CONDA_ENV | Conda environment created during setup |
 
-Only the allocation required for your selected stage needs to be configured.
+Only the allocation required for your selected workflow needs to be configured.
 
 To check your available allocations:
 
@@ -108,7 +142,9 @@ export NERSC_MEM=128G
 export NERSC_TIME=03:00:00
 ```
 
-Adjust these according to your recording size, processing requirements and available allocation.
+Adjust these according to your recording size, processing requirements, selected CPU or GPU allocation and permitted NERSC resource limits.
+
+The optimal resource settings for the modular workflow are still undergoing validation.
 
 ### Step 6: Prepare your input data
 
@@ -121,6 +157,8 @@ mkdir -p "$DATA_DIR"
 
 cp /path/to/your_recording.nwb "$DATA_DIR/"
 ```
+
+For raw Maxwell HDF5 input, follow the data preparation instructions in Route 3.
 
 Use a separate project or input directory for each independent recording session.
 
@@ -135,7 +173,7 @@ mea_pipeline_run/
 └── tmp/
 ```
 
-The remaining directories are created automatically when the pipeline is submitted.
+The remaining directories are created automatically when the scientific pipeline is submitted.
 
 ---
 
@@ -165,7 +203,7 @@ From the repository root, run:
 bash scripts/run_nersc.sh all
 ```
 
-The launcher automatically submits the workflow using your GPU allocation.
+The launcher submits the workflow using your GPU allocation.
 
 All five scientific stages are executed in sequence, with intermediate outputs verified before being passed to subsequent stages.
 
@@ -353,6 +391,8 @@ bash scripts/run_nersc.sh STAGE UNIT_ID INPUT_DIRECTORY
 
 Keep the unit ID consistent with the input bundle.
 
+Ensure the input directory is accessible inside the Shifter container when using a bundle outside the configured project directory.
+
 For additional information, see:
 
 - [Scientific stages](docs/SCIENTIFIC_STAGES.md)
@@ -361,9 +401,7 @@ For additional information, see:
 
 ### Run a stage interactively
 
-For testing, debugging or monitoring a stage directly,
-you can use an interactive NERSC allocation instead
-of submitting a batch job.
+For testing, debugging or monitoring a stage directly, you can use an interactive NERSC allocation instead of submitting a batch job.
 
 From the repository root:
 
@@ -386,12 +424,11 @@ SLURM_SUBMIT_DIR="$PWD" \
     bash scripts/submit_mea_pipeline_nersc_template.sh preprocessing
 ```
 
-Replace `preprocessing` with `analysis`, `reporting`
-or `export` to run another CPU stage, provided its
-required input bundle is available.
+Replace `preprocessing` with `analysis`, `reporting` or `export` to run another CPU stage, provided its required input bundle is available.
 
-For sorting or the complete pipeline, request a GPU
-allocation instead:
+For sorting or the complete pipeline, request a GPU allocation instead.
+
+For example:
 
 ```bash
 salloc --account="$NERSC_GPU_ACCOUNT" \
@@ -404,7 +441,9 @@ salloc --account="$NERSC_GPU_ACCOUNT" \
     --time="$NERSC_TIME"
 ```
 
-For example, run spike sorting:
+Adjust the GPU count, QOS, CPU count and memory according to the limits of your allocation. This modular GPU allocation example requires further validation.
+
+Once allocated, run spike sorting:
 
 ```bash
 SLURM_SUBMIT_DIR="$PWD" \
@@ -421,9 +460,9 @@ exit
 
 ## Route 3: Maxwell HDF5 conversion
 
-**Input:** Raw Maxwell recording
+**Input:** Raw Maxwell HDF5 recording
 
-The Maxwell conversion workflow supports raw Maxwell recordings, including MaxOne and MaxTwo inputs.
+The Maxwell conversion workflow supports MaxOne and MaxTwo recordings.
 
 ```text
 Raw Maxwell HDF5
@@ -434,7 +473,7 @@ Verified converted recording
   ↓
 Preprocessing
   ↓
-Sorting
+Kilosort4 spike sorting
   ↓
 Analysis
   ↓
@@ -445,16 +484,362 @@ Final NWB export
 
 Users can perform conversion independently or continue with the scientific stages.
 
-The conversion workflow requires Nextflow 26.04.6, which is separate from the Nextflow version used by the NWB workflows.
+On NERSC, conversion uses Nextflow 26.04.6 and Podman HPC, while the downstream scientific stages use Nextflow 23.08.0-edge and Shifter.
 
-The dedicated NERSC conversion launcher is pending implementation and validation.
+Both Nextflow versions and the Podman HPC wrapper are installed automatically by `scripts/setup_nersc.sh`.
 
-For the existing conversion interface and input configuration, see:
+### Step 1: Prepare your project
+
+From the repository root:
+
+```bash
+source run_config.env
+
+export CONVERSION_DIR="$PROJECT_DIR/conversion"
+
+mkdir -p "$DATA_DIR" "$TMPDIR" "$RESULTS_PATH" \
+    "$WORK_DIR" "$RESULTS_PATH/nextflow" \
+    "$CONVERSION_DIR/config" "$CONVERSION_DIR/results"
+
+cp /path/to/data.raw.h5 "$DATA_DIR/"
+```
+
+The project directory will contain:
+
+```text
+mea_pipeline_run/
+├── data/
+│   └── data.raw.h5
+├── conversion/
+│   ├── config/
+│   ├── results/
+│   └── nextflow_work/
+├── results/
+├── nextflow_work/
+├── logs/
+└── tmp/
+```
+
+Conversion and scientific workflow directories are kept separate.
+
+### Step 2: Prepare conversion configuration files
+
+The existing Maxwell conversion interface supports three JSON configuration files:
+
+| File | Purpose |
+|---|---|
+| recordings.json | Raw recording locations and Maxwell device types |
+| unit-bindings.json | Recording or well selection and unique unit identifiers |
+| conversion.json | Conversion settings and output locations |
+
+For complete input definitions, refer to the maintained documentation:
 
 - [Maxwell conversion](docs/MAXWELL_CONVERSION.md)
-- [Complete raw and NWB workflow](docs/FULL_WORKFLOW.md)
+- [Converter source](docs/CONVERTER_SOURCE.md)
 
-Preserve the generated `units.json` manifest and conversion provenance when passing converted recordings to downstream stages.
+The following examples describe a single MaxOne recording.
+
+Create the three JSON files inside:
+
+```text
+$CONVERSION_DIR/config/
+```
+
+Use your actual absolute paths and recording identifiers in the JSON files. Shell variables such as `$PROJECT_DIR` are not automatically expanded inside JSON.
+
+#### recordings.json
+
+Defines the location and format of the original recording.
+
+```json
+[
+  {
+    "input_uri": "file:///absolute/path/to/data.raw.h5",
+    "data_format": "maxone"
+  }
+]
+```
+
+For MaxTwo recordings, use the appropriate `maxtwo` format and well selections described in the Maxwell conversion documentation.
+
+#### unit-bindings.json
+
+Defines which recording or well should be converted into a scientific unit.
+
+```json
+[
+  {
+    "input_uri": "file:///absolute/path/to/data.raw.h5",
+    "unit_name": "recording",
+    "metadata": {
+      "unit_id": "recording_01"
+    }
+  }
+]
+```
+
+For MaxOne recordings, use `recording` as the unit name.
+
+For MaxTwo recordings, use the selected well name, such as `well002`.
+
+The `input_uri` must match the corresponding entry in `recordings.json`.
+
+Use a unique unit ID for each selected recording or well.
+
+#### conversion.json
+
+Defines the conversion request.
+
+```json
+{
+  "recordings_file": "/absolute/path/to/conversion/config/recordings.json",
+  "unit_bindings_file": "/absolute/path/to/conversion/config/unit-bindings.json",
+  "settings": {},
+  "output_uri": "/absolute/path/to/conversion/results",
+  "run_id": "recording_01",
+  "step_id": "convert"
+}
+```
+
+For this single recording example, use the same identifier for `run_id` and `UNIT_ID`.
+
+The output directory must already exist.
+
+An empty `settings` object preserves the original converter's default behavior.
+
+For multiple recordings, MaxTwo wells and advanced scientific settings, refer to:
+
+[Maxwell conversion documentation](docs/MAXWELL_CONVERSION.md)
+
+### Step 3: Request CPU resources
+
+From the repository root:
+
+```bash
+source run_config.env
+
+salloc --account="$NERSC_CPU_ACCOUNT" \
+    --constraint=cpu \
+    --qos=shared_interactive \
+    --nodes=1 \
+    --cpus-per-task="$NERSC_CPUS" \
+    --mem="$NERSC_MEM" \
+    --time="$NERSC_TIME"
+```
+
+Wait until the compute node is allocated before starting the conversion.
+
+### Step 4: Run Maxwell conversion
+
+Once the compute node is allocated, run from the repository root:
+
+```bash
+source run_config.env
+
+export CONVERSION_DIR="$PROJECT_DIR/conversion"
+
+module load conda
+source "$(conda info --base)/etc/profile.d/conda.sh"
+conda activate "$CONDA_ENV"
+
+export PATH="$PWD/.tools/bin:$PATH"
+```
+
+Start the conversion workflow:
+
+```bash
+NXF_VER=26.04.6 NXF_SYNTAX_PARSER=v1 \
+    .tools/nextflow26/nextflow \
+    -C pipeline/nextflow_conversion_nersc.config \
+    -log "$CONVERSION_DIR/conversion.log" \
+    run pipeline/main_conversion.nf \
+    -lib pipeline/components/maxwell-native/lib \
+    -params-file "$CONVERSION_DIR/config/conversion.json" \
+    -work-dir "$CONVERSION_DIR/nextflow_work" \
+    -resume
+```
+
+The NERSC conversion configuration:
+
+- Uses the local Nextflow executor
+- Enables Podman HPC
+- Retrieves pinned container images from Docker Hub
+- Mounts the configured project directory
+- Preserves the existing Maxwell conversion implementation
+
+No manual container downloads or Podman wrapper creation are required after setup.
+
+The workflow performs recording selection, discovery, preparation, native conversion, artifact publication and final unit materialization.
+
+Depending on existing verified artifacts, the workflow may convert a new recording or reuse compatible conversion outputs.
+
+### Step 5: Locate converted recordings
+
+Monitor the workflow until all required conversion and verification tasks complete successfully.
+
+The conversion outputs are published under:
+
+```text
+$CONVERSION_DIR/results/bridge/<RUN_ID>/convert/
+```
+
+For the single recording example:
+
+```text
+conversion/results/bridge/recording_01/convert/
+├── units/
+│   └── recording_01/
+└── units.json
+```
+
+Each converted unit directory contains the recording and associated conversion artifacts.
+
+The workflow also generates a completion record identified by the final `BRIDGE_COMPLETION` message.
+
+The completion record provides the reference to the generated `units.json` manifest.
+
+Preserve:
+
+- Converted NWB files
+- Companion artifacts
+- Conversion metadata and provenance
+- The complete converted unit directories
+- The generated `units.json` manifest
+- The conversion completion record
+
+Do not move or remove individual files from a converted unit directory.
+
+### Step 6: Continue with scientific preprocessing
+
+After successful conversion and final verification, the generated `units.json` manifest can be passed directly to the scientific workflow.
+
+This preserves the metadata and provenance associated with converted recordings.
+
+From the repository root, within a suitable CPU allocation:
+
+```bash
+source run_config.env
+
+export CONVERSION_DIR="$PROJECT_DIR/conversion"
+
+module load conda
+source "$(conda info --base)/etc/profile.d/conda.sh"
+conda activate "$CONDA_ENV"
+
+mkdir -p "$RESULTS_PATH/nextflow" "$WORK_DIR" "$TMPDIR"
+
+cd pipeline
+```
+
+Run preprocessing:
+
+```bash
+NXF_VER=23.08.0-edge \
+    ../.tools/nextflow \
+    -C nextflow_nersc_template.config \
+    -log "$RESULTS_PATH/nextflow/preprocessing_${UNIT_ID}.log" \
+    run main_stages.nf \
+    --stage preprocessing \
+    --units_file "$CONVERSION_DIR/results/bridge/$UNIT_ID/convert/units.json" \
+    --preprocessing_args="--motion skip --denoising cmr" \
+    --n_jobs 1 \
+    --results_path "$RESULTS_PATH" \
+    -work-dir "$WORK_DIR" \
+    -resume
+```
+
+The example assumes the conversion `run_id` matches `UNIT_ID`. If you used a different run ID, update the manifest path accordingly.
+
+Expected preprocessing output:
+
+```text
+$RESULTS_PATH/preprocessing/bundles/<UNIT_ID>.prepared/
+```
+
+Once preprocessing completes successfully, continue with the independent scientific stages described in Route 2.
+
+From the repository root:
+
+```bash
+bash scripts/run_nersc.sh sorting
+```
+
+After sorting completes:
+
+```bash
+bash scripts/run_nersc.sh analysis
+```
+
+After analysis completes:
+
+```bash
+bash scripts/run_nersc.sh reporting
+```
+
+After reporting completes:
+
+```bash
+bash scripts/run_nersc.sh export
+```
+
+For multiple converted recordings, specify the corresponding unit ID when submitting each downstream stage.
+
+### Step 7: Run all scientific stages after conversion
+
+Alternatively, the scientific workflow supports passing the converted `units.json` manifest directly to the complete five-stage workflow.
+
+Within a suitable GPU allocation, from the repository root:
+
+```bash
+source run_config.env
+
+export CONVERSION_DIR="$PROJECT_DIR/conversion"
+
+module load conda
+source "$(conda info --base)/etc/profile.d/conda.sh"
+conda activate "$CONDA_ENV"
+
+mkdir -p "$RESULTS_PATH/nextflow" "$WORK_DIR" "$TMPDIR"
+
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
+cd pipeline
+```
+
+Run:
+
+```bash
+NXF_VER=23.08.0-edge \
+    ../.tools/nextflow \
+    -C nextflow_nersc_template.config \
+    -log "$RESULTS_PATH/nextflow/all_${UNIT_ID}.log" \
+    run main_stages.nf \
+    --stage all \
+    --units_file "$CONVERSION_DIR/results/bridge/$UNIT_ID/convert/units.json" \
+    --preprocessing_args="--motion skip --denoising cmr" \
+    --params_file "../scripts/params_no_motion.json" \
+    --torch_device cuda \
+    --n_jobs 1 \
+    --results_path "$RESULTS_PATH" \
+    -work-dir "$WORK_DIR" \
+    -resume
+```
+
+Expected final output:
+
+```text
+$RESULTS_PATH/export/bundles/<UNIT_ID>.exported/
+```
+
+The separate NERSC conversion and downstream scientific workflow is undergoing end-to-end validation.
+
+The full raw-capable workflow described in the main pipeline documentation has not yet been validated as a single invocation on NERSC.
+
+See also:
+
+- [Maxwell conversion](docs/MAXWELL_CONVERSION.md)
+- [Scientific stages](docs/SCIENTIFIC_STAGES.md)
+- [Full workflow](docs/FULL_WORKFLOW.md)
 
 ---
 
@@ -472,7 +857,14 @@ squeue -u "$USER"
 sacct -j JOB_ID
 ```
 
-### Monitor Nextflow progress
+For a running job:
+
+```bash
+sstat -a -j JOB_ID \
+    --format=JobID,AveCPU,AveRSS,MaxRSS
+```
+
+### Monitor scientific workflow progress
 
 For example, to monitor preprocessing:
 
@@ -483,7 +875,7 @@ tail -f \
     "$RESULTS_PATH/nextflow/preprocessing_${UNIT_ID}.log"
 ```
 
-For the complete pipeline:
+For the complete scientific pipeline:
 
 ```bash
 tail -f \
@@ -494,9 +886,17 @@ Replace the stage name to monitor another stage.
 
 The log becomes available after the job starts.
 
+### Monitor Maxwell conversion
+
+```bash
+source run_config.env
+
+tail -f "$PROJECT_DIR/conversion/conversion.log"
+```
+
 ### SLURM logs
 
-SLURM output and error files are stored in:
+SLURM output and error files from the scientific batch launcher are stored in:
 
 ```text
 $PROJECT_DIR/logs/
@@ -544,7 +944,7 @@ Each completed bundle contains the required data, metadata and provenance for th
 
 Do not delete individual files from a bundle.
 
-Nextflow also generates:
+Nextflow also generates scientific workflow execution summaries:
 
 ```text
 nextflow/dag.html
@@ -553,7 +953,21 @@ nextflow/timeline.html
 nextflow/trace.txt
 ```
 
-These summary files are overwritten by subsequent runs. Stage-specific Nextflow logs are stored separately.
+These summary files are overwritten by subsequent scientific runs. Stage-specific Nextflow logs are stored separately.
+
+### Maxwell conversion results
+
+Maxwell conversion results are kept separately under:
+
+```text
+$PROJECT_DIR/conversion/results/
+```
+
+The conversion work directory is:
+
+```text
+$PROJECT_DIR/conversion/nextflow_work/
+```
 
 Avoid running multiple workflows concurrently within the same project directory.
 
@@ -561,7 +975,7 @@ Avoid running multiple workflows concurrently within the same project directory.
 
 ## 5. Resume an interrupted run
 
-The launcher automatically enables Nextflow resume functionality.
+The scientific launcher automatically enables Nextflow resume functionality.
 
 To resume preprocessing, run the same command again:
 
@@ -575,15 +989,19 @@ To resume the complete pipeline:
 bash scripts/run_nersc.sh all
 ```
 
+To resume Maxwell conversion, repeat the conversion command from Route 3 using the same configuration files, run ID and work directory.
+
 Nextflow can reuse successfully cached tasks when their inputs, configuration and cached outputs remain unchanged.
 
-Keep the Nextflow work directory and repository's Nextflow cache intact.
+Keep the Nextflow work directories and the repository's Nextflow cache intact.
+
+Do not delete partially completed work directories if you intend to resume the workflow.
 
 ---
 
 ## 6. Scientific configuration
 
-The NERSC launcher currently uses:
+The NERSC scientific launcher currently uses:
 
 - Common median reference denoising
 - Preprocessing without motion correction
@@ -599,10 +1017,15 @@ scripts/params_no_motion.json
 
 Review these settings before processing your experimental recordings.
 
+The Maxwell conversion workflow uses the settings provided in `conversion.json`.
+
+An empty `settings` object retains the converter's original defaults.
+
 For advanced scientific configuration, refer to:
 
 - [Process settings](docs/MODULAR_PROCESSES.md)
 - [Scientific stages](docs/SCIENTIFIC_STAGES.md)
+- [Maxwell conversion](docs/MAXWELL_CONVERSION.md)
 - [Runtime container images](containers/README.md)
 
 ---
@@ -623,13 +1046,27 @@ If required, check the available versions:
 module spider conda
 ```
 
-### Nextflow not found
+### Conda environment not found
 
 Run the setup script again:
 
 ```bash
 bash scripts/setup_nersc.sh
 ```
+
+If using a custom environment, ensure its name matches `CONDA_ENV` in `run_config.env`.
+
+### Nextflow not found
+
+Run:
+
+```bash
+bash scripts/setup_nersc.sh
+```
+
+The setup script installs both required versions.
+
+Do not replace the pinned versions with an arbitrary newer version.
 
 ### Job remains pending
 
@@ -641,23 +1078,98 @@ squeue -u "$USER"
 
 A pending job may be waiting for computing resources or scheduling priority.
 
+Verify that your project account, QOS and requested resources are compatible.
+
 ### Container image is being pulled
 
-Nextflow requests the required Shifter images automatically.
+The scientific workflow requests the required Shifter images automatically.
+
+The Maxwell conversion workflow uses Podman HPC to retrieve its pinned image from Docker Hub.
 
 Manual container downloads are not normally required.
+
+### Podman execution fails
+
+Ensure the setup script completed successfully.
+
+For Maxwell conversion, add the repository's Podman HPC wrapper to your PATH:
+
+```bash
+export PATH="$PWD/.tools/bin:$PATH"
+```
+
+Check the selected executable:
+
+```bash
+command -v podman
+```
+
+The executable should resolve to the repository's `.tools/bin/podman` wrapper.
+
+From a suitable compute allocation, check:
+
+```bash
+podman version
+```
+
+The Maxwell conversion configuration explicitly uses Docker Hub as its container registry.
+
+### Maxwell conversion library not found
+
+Ensure the conversion command includes the native component library:
+
+```bash
+-lib pipeline/components/maxwell-native/lib
+```
+
+Use the library path shown in the NERSC conversion command.
+
+### Maxwell input not found
+
+Check that:
+
+- The original HDF5 file exists
+- The JSON files contain absolute paths
+- The recording URI matches across the input configuration files
+- The requested Maxwell device format is correct
+- The requested recording or well exists
+- All required paths are accessible inside the container
 
 ### Input bundle not found
 
 Verify that the preceding stage completed successfully and that the correct unit ID and project directory are configured.
 
+For Maxwell conversion outputs, preserve the complete converted unit directory and use the generated `units.json` manifest.
+
+### Packaging and verification take longer than expected
+
+The modular workflow packages intermediate scientific outputs into portable bundles.
+
+Packaging may involve:
+
+- Copying large recording files
+- Calculating checksums
+- Validating scientific data
+- Verifying recording and artifact consistency
+- Publishing verified output bundles
+
+Packaging can take longer than the scientific processing step itself.
+
+Check the Nextflow log and SLURM resource usage before concluding that a process has stalled.
+
+Packaging performance and CPU utilization on NERSC are currently undergoing benchmarking.
+
 ### Insufficient memory or runtime
 
 Adjust the resource settings in `run_config.env` and resubmit the stage.
 
+For interactive execution, request a new allocation with appropriate resources.
+
 ### Storage
 
-Intermediate bundles retain original recordings and scientific outputs. Ensure sufficient scratch storage is available.
+Intermediate bundles retain original recordings and scientific outputs.
+
+Ensure sufficient scratch storage is available.
 
 Back up important results before deleting temporary data or before scratch data is purged.
 
@@ -667,9 +1179,32 @@ Back up important results before deleting temporary data or before scratch data 
 
 The original NERSC pipeline was validated on Perlmutter using Nextflow 23.08.0-edge, Java 17 and Kilosort4 GPU execution.
 
-The modular NERSC launcher and independent scientific stages are undergoing validation.
+The modular NERSC workflow is undergoing validation.
 
-The Maxwell conversion route requires separate NERSC validation.
+| Component | Validation status |
+|---|---|
+| NERSC Conda module | Tested |
+| Nextflow 23.08.0-edge | Tested |
+| Nextflow 26.04.6 | Tested |
+| Shifter scientific container execution | Tested |
+| Podman HPC wrapper | Tested |
+| Docker Hub container retrieval | Tested |
+| NWB scientific preprocessing | Successfully executed |
+| Final preprocessing bundle verification | Validation in progress |
+| MaxOne recording discovery and preparation | Tested |
+| MaxOne HDF5 to NWB conversion | Successfully executed |
+| Native Maxwell artifact publication | Tested |
+| Final converted unit materialization and verification | Validation in progress |
+| MaxTwo conversion on NERSC | Pending validation |
+| Combined automatic setup from a fresh checkout | Pending validation |
+| Independent modular sorting, analysis, reporting and export | Pending complete validation |
+| Complete modular NWB workflow | Pending end-to-end validation |
+| Complete Maxwell conversion and downstream scientific workflow | Pending end-to-end validation |
+| Packaging CPU optimization | Pending benchmarking |
+
+Individual installation steps and runtime configurations have been tested on Perlmutter.
+
+The combined setup script, automated batch launcher, resource defaults and complete workflow require further validation before production use.
 
 ---
 
@@ -678,6 +1213,7 @@ The Maxwell conversion route requires separate NERSC validation.
 - [Main pipeline README](README.md)
 - [Scientific stages](docs/SCIENTIFIC_STAGES.md)
 - [Maxwell conversion](docs/MAXWELL_CONVERSION.md)
+- [Converter source](docs/CONVERTER_SOURCE.md)
 - [Full workflow](docs/FULL_WORKFLOW.md)
 - [Process settings](docs/MODULAR_PROCESSES.md)
 - [Portable bundles](docs/PORTABLE_BUNDLES.md)

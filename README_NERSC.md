@@ -359,6 +359,64 @@ For additional information, see:
 - [Process settings](docs/MODULAR_PROCESSES.md)
 - [Portable output bundles](docs/PORTABLE_BUNDLES.md)
 
+### Run a stage interactively
+
+For testing, debugging or monitoring a stage directly,
+you can use an interactive NERSC allocation instead
+of submitting a batch job.
+
+From the repository root:
+
+```bash
+source run_config.env
+
+salloc --account="$NERSC_CPU_ACCOUNT" \
+    --constraint=cpu \
+    --qos=shared_interactive \
+    --nodes=1 \
+    --cpus-per-task="$NERSC_CPUS" \
+    --mem="$NERSC_MEM" \
+    --time="$NERSC_TIME"
+```
+
+Once the compute node is allocated, run preprocessing:
+
+```bash
+SLURM_SUBMIT_DIR="$PWD" \
+    bash scripts/submit_mea_pipeline_nersc_template.sh preprocessing
+```
+
+Replace `preprocessing` with `analysis`, `reporting`
+or `export` to run another CPU stage, provided its
+required input bundle is available.
+
+For sorting or the complete pipeline, request a GPU
+allocation instead:
+
+```bash
+salloc --account="$NERSC_GPU_ACCOUNT" \
+    --constraint=gpu \
+    --gpus=1 \
+    --qos=interactive \
+    --nodes=1 \
+    --cpus-per-task="$NERSC_CPUS" \
+    --mem="$NERSC_MEM" \
+    --time="$NERSC_TIME"
+```
+
+For example, run spike sorting:
+
+```bash
+SLURM_SUBMIT_DIR="$PWD" \
+    bash scripts/submit_mea_pipeline_nersc_template.sh sorting
+```
+
+When finished, release the interactive allocation:
+
+```bash
+exit
+```
+
 ---
 
 ## Route 3: Maxwell HDF5 conversion

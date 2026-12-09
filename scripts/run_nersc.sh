@@ -40,7 +40,7 @@ case "$STAGE" in
         ;;
 esac
 
-if [[ -z "$ACCOUNT" || "$ACCOUNT" == *"<"* ]]; then
+if [[ -z "$ACCOUNT" || "$ACCOUNT" == *"<"* || "$ACCOUNT" == YOUR_* ]]; then
     echo "ERROR: Configure your NERSC allocation account."
     exit 1
 fi

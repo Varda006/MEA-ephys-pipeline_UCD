@@ -1,227 +1,626 @@
-# MEA Ephys Pipeline on NERSC
+# MEA Electrophysiology Pipeline on NERSC
 
-Reusable NERSC/Perlmutter setup for the MEA electrophysiology Nextflow pipeline.
+This guide explains how to set up and run the modular MEA electrophysiology pipeline on NERSC Perlmutter.
 
-The NERSC setup has been validated with:
+## Choose your workflow
 
-- Nextflow 23.08.0-edge
-- Java 17
-- Python 3.11
-- NWB input
-- Kilosort4 GPU spike sorting
-- preprocessing
-- postprocessing
-- curation
-- visualization
-- report generation
-- burst detection
-- NWB export
+| Route | Starting input | Workflow |
+|---|---|---|
+| [Route 1](#route-1-run-the-complete-pipeline) | NWB | Run all stages |
+| [Route 2](#route-2-run-individual-stages) | NWB or previous stage output | Run individual stages |
+| [Route 3](#route-3-maxwell-hdf5-conversion) | Maxwell HDF5 | Convert to NWB and run scientific stages |
 
-This list records the original NERSC setup. The modular branch shares the
-[workflow runtime image map](containers/README.md) with the local and NRP callers;
-its newly configured images are locally validated and await registry publication.
-Local parser/profile checks do not establish a new Shifter or Perlmutter run.
-NERSC launch scripts, environment setup and its independent profile remain intact.
+Complete the initial setup below before selecting a workflow.
 
-## Quick start
+---
 
-### 1. Clone the NERSC branch
+## 1. Prerequisites
+
+You will need:
+
+- An active NERSC account
+- Access to Perlmutter
+- A CPU and/or GPU project allocation
+- Sufficient scratch storage for input data, intermediate files and results
+
+No manual installation of Docker, Java, Nextflow or scientific Python packages is required for the NWB workflows.
+
+The pipeline uses Shifter to run containerized scientific processes.
+
+## 2. Initial setup
+
+This section only needs to be completed once per installation.
+
+### Step 1: Connect to NERSC
 
 ```bash
-git clone -b nersc-reusable-setup \
-  https://github.com/BenShalomLab/MEA-ephys-pipeline.git
-
-cd MEA-ephys-pipeline
+ssh YOUR_USERNAME@perlmutter.nersc.gov
 ```
 
-### 2. Set up the NERSC environment
+### Step 2: Clone the repository
+
+```bash
+cd "$SCRATCH"
+
+git clone -b feature/modular-ks4 \
+    https://github.com/Varda006/MEA-ephys-pipeline_UCD.git
+
+cd MEA-ephys-pipeline_UCD
+```
+
+### Step 3: Set up the environment
 
 ```bash
 bash scripts/setup_nersc.sh
 ```
 
-This automatically:
+The setup script automatically:
 
-- initializes the Allen Neural Dynamics Git submodule
-- creates or updates the `env_ephys` Conda environment
-- installs Nextflow 23.08.0-edge
-- installs Java 17
-- verifies the installed versions
+- Loads the NERSC Conda module
+- Initializes required Git submodules
+- Creates or updates the `env_ephys` environment
+- Installs Python 3.11 and Java 17
+- Installs Nextflow 23.08.0-edge
+- Verifies the installed versions
 
-Users do not need to install Java or Nextflow manually or modify `.bashrc`. The setup script installs Java through Conda and pins the validated Nextflow 23.08.0-edge executable inside the repository.
-
-### 3. Create the run configuration
+### Step 4: Configure your project
 
 ```bash
 cp run_config.example.env run_config.env
+
 nano run_config.env
 ```
 
-Normally only two values need to be changed:
+Update the following values:
 
 ```bash
-export NERSC_ACCOUNT=<YOUR_NERSC_ACCOUNT>
-export PROJECT_DIR=/pscratch/sd/<first-letter>/<username>/mea_pipeline_run
+export NERSC_CPU_ACCOUNT="YOUR_CPU_ACCOUNT"
+export NERSC_GPU_ACCOUNT="YOUR_GPU_ACCOUNT"
+
+export PROJECT_DIR="$SCRATCH/mea_pipeline_run"
+
+export UNIT_ID="recording_01"
 ```
 
-### 4. Add input data
+| Setting | Description |
+|---|---|
+| NERSC_CPU_ACCOUNT | Your CPU allocation |
+| NERSC_GPU_ACCOUNT | Your GPU allocation |
+| PROJECT_DIR | Directory containing data and results |
+| UNIT_ID | Unique identifier for your recording |
 
-Put NWB input files in:
+Only the allocation required for your selected stage needs to be configured.
 
-```text
-$PROJECT_DIR/data
-```
-
-### 5. Submit the pipeline
-
-From the repository root:
+To check your available allocations:
 
 ```bash
-scripts/run_nersc.sh
+sacctmgr show assoc user="$USER"
 ```
 
-The launcher reads `run_config.env`, creates the required directories, and submits the SLURM job with the selected NERSC account.
+### Step 5: Configure computing resources
 
-## Monitor the run
+The following starting defaults are provided in `run_config.env`:
 
 ```bash
-squeue -u $USER
+export NERSC_QOS=regular
+export NERSC_CPUS=4
+export NERSC_MEM=128G
+export NERSC_TIME=03:00:00
 ```
 
-To follow Nextflow:
+Adjust these according to your recording size, processing requirements and available allocation.
+
+### Step 6: Prepare your input data
+
+For NWB input:
 
 ```bash
 source run_config.env
-tail -f "$RESULTS_PATH/nextflow/nextflow.log"
+
+mkdir -p "$DATA_DIR"
+
+cp /path/to/your_recording.nwb "$DATA_DIR/"
 ```
 
-The pipeline uses `-resume`, so completed processes can be reused when the same work directory is retained.
+Use a separate project or input directory for each independent recording session.
 
-## Pipeline stages
-
-1. job dispatch
-2. preprocessing
-3. Kilosort4 spike sorting
-4. postprocessing
-5. curation
-6. visualization
-7. report generation
-8. burst detection
-9. results collection
-10. NWB export
-
-## Configuration files
-
-Main reusable configuration files:
+Your project directory will have the following structure:
 
 ```text
-run_config.example.env
-environment/nersc.yml
-pipeline/nextflow_nersc_template.config
-pipeline/capsule_versions.env
+mea_pipeline_run/
+├── data/
+├── results/
+├── nextflow_work/
+├── logs/
+└── tmp/
+```
+
+The remaining directories are created automatically when the pipeline is submitted.
+
+---
+
+## Route 1: Run the complete pipeline
+
+**Input:** NWB recording session
+
+**Execution:**
+
+```text
+NWB
+  ↓
+Preprocessing
+  ↓
+Kilosort4 spike sorting
+  ↓
+Analysis
+  ↓
+Reporting
+  ↓
+Final NWB export
+```
+
+From the repository root, run:
+
+```bash
+bash scripts/run_nersc.sh all
+```
+
+The launcher automatically submits the workflow using your GPU allocation.
+
+All five scientific stages are executed in sequence, with intermediate outputs verified before being passed to subsequent stages.
+
+Final output:
+
+```text
+$RESULTS_PATH/export/bundles/<UNIT_ID>.exported/
+```
+
+---
+
+## Route 2: Run individual stages
+
+Each scientific stage can be executed independently.
+
+This is useful when you want to:
+
+- Inspect intermediate results
+- Run only the required stages
+- Continue from a previously completed stage
+- Use CPU and GPU allocations separately
+- Troubleshoot a particular stage
+
+### Quick command reference
+
+| Stage | Command | Allocation |
+|---|---|---|
+| Preprocessing | `bash scripts/run_nersc.sh preprocessing` | CPU |
+| Spike sorting | `bash scripts/run_nersc.sh sorting` | GPU |
+| Analysis | `bash scripts/run_nersc.sh analysis` | CPU |
+| Reporting | `bash scripts/run_nersc.sh reporting` | CPU |
+| NWB export | `bash scripts/run_nersc.sh export` | CPU |
+
+Wait for each required preceding stage to complete successfully before submitting the next stage.
+
+### Stage 1: Preprocessing
+
+Run:
+
+```bash
+bash scripts/run_nersc.sh preprocessing
+```
+
+Input:
+
+```text
+$DATA_DIR/
+```
+
+Performs:
+
+- Recording identification
+- Job dispatch
+- Recording preprocessing
+- Filtering and denoising
+- Prepared recording verification
+
+Output:
+
+```text
+$RESULTS_PATH/preprocessing/bundles/<UNIT_ID>.prepared/
+```
+
+### Stage 2: Kilosort4 spike sorting
+
+Run:
+
+```bash
+bash scripts/run_nersc.sh sorting
+```
+
+Input:
+
+```text
+$RESULTS_PATH/preprocessing/bundles/<UNIT_ID>.prepared/
+```
+
+Performs Kilosort4 spike sorting using a GPU.
+
+Output:
+
+```text
+$RESULTS_PATH/sorting/bundles/<UNIT_ID>.sorted/
+```
+
+### Stage 3: Analysis
+
+Run:
+
+```bash
+bash scripts/run_nersc.sh analysis
+```
+
+Input:
+
+```text
+$RESULTS_PATH/sorting/bundles/<UNIT_ID>.sorted/
+```
+
+Performs:
+
+- Postprocessing
+- Quality metrics calculation
+- Automated curation
+- Visualization
+- Results collection
+
+Output:
+
+```text
+$RESULTS_PATH/analysis/bundles/<UNIT_ID>.analyzed/
+```
+
+### Stage 4: Reporting
+
+Run:
+
+```bash
+bash scripts/run_nersc.sh reporting
+```
+
+Input:
+
+```text
+$RESULTS_PATH/analysis/bundles/<UNIT_ID>.analyzed/
+```
+
+Generates:
+
+- Waveform plots
+- Unit location plots
+- Quality metrics
+- Curation reports
+- Spike times
+- Burst detection results
+- Network activity plots
+
+Output:
+
+```text
+$RESULTS_PATH/reporting/bundles/<UNIT_ID>.reported/
+```
+
+### Stage 5: Final NWB export
+
+Run:
+
+```bash
+bash scripts/run_nersc.sh export
+```
+
+Input:
+
+```text
+$RESULTS_PATH/reporting/bundles/<UNIT_ID>.reported/
+```
+
+Generates the final derived NWB outputs.
+
+Output:
+
+```text
+$RESULTS_PATH/export/bundles/<UNIT_ID>.exported/
+```
+
+The original and derived NWB files are retained separately.
+
+### Use an existing stage output
+
+By default, the launcher automatically identifies the required input using your project directory and unit ID.
+
+To provide an existing bundle from another project:
+
+```bash
+bash scripts/run_nersc.sh sorting \
+    recording_01 \
+    /absolute/path/to/recording_01.prepared
+```
+
+The general syntax is:
+
+```bash
+bash scripts/run_nersc.sh STAGE UNIT_ID INPUT_DIRECTORY
+```
+
+Keep the unit ID consistent with the input bundle.
+
+For additional information, see:
+
+- [Scientific stages](docs/SCIENTIFIC_STAGES.md)
+- [Process settings](docs/MODULAR_PROCESSES.md)
+- [Portable output bundles](docs/PORTABLE_BUNDLES.md)
+
+---
+
+## Route 3: Maxwell HDF5 conversion
+
+**Input:** Raw Maxwell recording
+
+The Maxwell conversion workflow supports raw Maxwell recordings, including MaxOne and MaxTwo inputs.
+
+```text
+Raw Maxwell HDF5
+  ↓
+NWB conversion
+  ↓
+Verified converted recording
+  ↓
+Preprocessing
+  ↓
+Sorting
+  ↓
+Analysis
+  ↓
+Reporting
+  ↓
+Final NWB export
+```
+
+Users can perform conversion independently or continue with the scientific stages.
+
+The conversion workflow requires Nextflow 26.04.6, which is separate from the Nextflow version used by the NWB workflows.
+
+The dedicated NERSC conversion launcher is pending implementation and validation.
+
+For the existing conversion interface and input configuration, see:
+
+- [Maxwell conversion](docs/MAXWELL_CONVERSION.md)
+- [Complete raw and NWB workflow](docs/FULL_WORKFLOW.md)
+
+Preserve the generated `units.json` manifest and conversion provenance when passing converted recordings to downstream stages.
+
+---
+
+## 3. Monitor your pipeline
+
+### Check submitted jobs
+
+```bash
+squeue -u "$USER"
+```
+
+### Check job status and resource usage
+
+```bash
+sacct -j JOB_ID
+```
+
+### Monitor Nextflow progress
+
+For example, to monitor preprocessing:
+
+```bash
+source run_config.env
+
+tail -f \
+    "$RESULTS_PATH/nextflow/preprocessing_${UNIT_ID}.log"
+```
+
+For the complete pipeline:
+
+```bash
+tail -f \
+    "$RESULTS_PATH/nextflow/all_${UNIT_ID}.log"
+```
+
+Replace the stage name to monitor another stage.
+
+The log becomes available after the job starts.
+
+### SLURM logs
+
+SLURM output and error files are stored in:
+
+```text
+$PROJECT_DIR/logs/
+```
+
+### Cancel a job
+
+```bash
+scancel JOB_ID
+```
+
+---
+
+## 4. Locate your results
+
+```bash
+source run_config.env
+
+ls "$RESULTS_PATH"
+```
+
+Results are organized by scientific stage:
+
+```text
+results/
+├── preprocessing/
+│   ├── artifacts/
+│   └── bundles/
+├── sorting/
+│   ├── artifacts/
+│   └── bundles/
+├── analysis/
+│   ├── artifacts/
+│   └── bundles/
+├── reporting/
+│   ├── artifacts/
+│   └── bundles/
+├── export/
+│   ├── artifacts/
+│   └── bundles/
+└── nextflow/
+```
+
+Each completed bundle contains the required data, metadata and provenance for the next stage.
+
+Do not delete individual files from a bundle.
+
+Nextflow also generates:
+
+```text
+nextflow/dag.html
+nextflow/report.html
+nextflow/timeline.html
+nextflow/trace.txt
+```
+
+These summary files are overwritten by subsequent runs. Stage-specific Nextflow logs are stored separately.
+
+Avoid running multiple workflows concurrently within the same project directory.
+
+---
+
+## 5. Resume an interrupted run
+
+The launcher automatically enables Nextflow resume functionality.
+
+To resume preprocessing, run the same command again:
+
+```bash
+bash scripts/run_nersc.sh preprocessing
+```
+
+To resume the complete pipeline:
+
+```bash
+bash scripts/run_nersc.sh all
+```
+
+Nextflow can reuse successfully cached tasks when their inputs, configuration and cached outputs remain unchanged.
+
+Keep the Nextflow work directory and repository's Nextflow cache intact.
+
+---
+
+## 6. Scientific configuration
+
+The NERSC launcher currently uses:
+
+- Common median reference denoising
+- Preprocessing without motion correction
+- Kilosort4 without motion correction
+- GPU execution for spike sorting
+- SpikeInterface 0.103.2
+
+Kilosort4 settings are stored in:
+
+```text
 scripts/params_no_motion.json
 ```
 
-`pipeline/capsule_versions.env` is the source of truth for tested capsule versions.
+Review these settings before processing your experimental recordings.
 
-Vendored capsules run this checkout's maintained code and retain their original
-pins/licenses with local changes documented in `capsules/*/UPSTREAM.md`. Changing a
-pin alone does not replace that code. The results collector is also vendored: it
-preserves the real source directory when a pipeline data path is explicit, avoiding
-dangling analyzer references after portable staging. Its scientific processing and
-standalone/AIND mapping without that argument remain unchanged.
+For advanced scientific configuration, refer to:
 
-The validated SpikeInterface version is:
+- [Process settings](docs/MODULAR_PROCESSES.md)
+- [Scientific stages](docs/SCIENTIFIC_STAGES.md)
+- [Runtime container images](containers/README.md)
 
-```text
-0.103.2
+---
+
+## 7. Troubleshooting
+
+### Conda module not found
+
+Load the currently available NERSC Conda module:
+
+```bash
+module load conda
 ```
 
-Do not independently hardcode a different SpikeInterface version in the NERSC setup.
+If required, check the available versions:
 
-## Main outputs
-
-Results are written under:
-
-```text
-$PROJECT_DIR/results
+```bash
+module spider conda
 ```
 
-Important output directories include:
+### Nextflow not found
 
-```text
-results/nwb
-results/spikesorted
-results/curated
-results/postprocessed
-results/visualization
-results/nextflow
+Run the setup script again:
+
+```bash
+bash scripts/setup_nersc.sh
 ```
 
-Nextflow summary files include:
+### Job remains pending
 
-```text
-results/nextflow/dag.html
-results/nextflow/report.html
-results/nextflow/timeline.html
-results/nextflow/trace.txt
+Check the SLURM queue:
+
+```bash
+squeue -u "$USER"
 ```
 
-## Custom analysis outputs
+A pending job may be waiting for computing resources or scheduling priority.
 
-Report generation may produce:
+### Container image is being pulled
 
-```text
-waveforms_grid.pdf
-locations_unfiltered.pdf
-locations_206_units.pdf
-metrics_curated.xlsx
-qm_unfiltered.xlsx
-rejection_log.xlsx
-report_summary.json
-spike_times.npy
-```
+Nextflow requests the required Shifter images automatically.
 
-Burst detection may produce:
+Manual container downloads are not normally required.
 
-```text
-network_results.json
-raster_burst_plot.png
-raster_burst_plot.svg
-raster_burst_plot_30s.png
-raster_burst_plot_30s.svg
-raster_burst_plot_60s.svg
-burst_detection.log
-```
+### Input bundle not found
 
-## Curation
+Verify that the preceding stage completed successfully and that the correct unit ID and project directory are configured.
 
-The default parameter file is:
+### Insufficient memory or runtime
 
-```text
-scripts/params_no_motion.json
-```
+Adjust the resource settings in `run_config.env` and resubmit the stage.
 
-The current default curation rule is:
+### Storage
 
-```text
-isi_violations_ratio < 0.5 and presence_ratio > 0.8 and firing_rate > 0.1
-```
+Intermediate bundles retain original recordings and scientific outputs. Ensure sufficient scratch storage is available.
 
-Users can modify the curation criteria for their experiment.
+Back up important results before deleting temporary data or before scratch data is purged.
 
-## Troubleshooting notes
+---
 
-Java is installed inside the `env_ephys` Conda environment. The validated Nextflow 23.08.0-edge executable is installed separately under `.tools/nextflow` by `scripts/setup_nersc.sh`.
+## 8. Validation status
 
-Do not add:
+The original NERSC pipeline was validated on Perlmutter using Nextflow 23.08.0-edge, Java 17 and Kilosort4 GPU execution.
 
-```text
-module load openjdk/17
-```
+The modular NERSC launcher and independent scientific stages are undergoing validation.
 
-That module was not available on Perlmutter during testing.
+The Maxwell conversion route requires separate NERSC validation.
 
-Do not add guessed HTTP or HTTPS proxy settings unless required by current NERSC documentation.
+---
 
-If a container runtime fails, troubleshoot the runtime separately before changing Python, SpikeInterface, or capsule versions.
+## Additional documentation
+
+- [Main pipeline README](README.md)
+- [Scientific stages](docs/SCIENTIFIC_STAGES.md)
+- [Maxwell conversion](docs/MAXWELL_CONVERSION.md)
+- [Full workflow](docs/FULL_WORKFLOW.md)
+- [Process settings](docs/MODULAR_PROCESSES.md)
+- [Portable bundles](docs/PORTABLE_BUNDLES.md)
+- [Container images](containers/README.md)

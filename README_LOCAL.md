@@ -1,55 +1,73 @@
-# MEA Electrophysiology Pipeline: Local Execution
+# MEA Electrophysiology Pipeline: General Execution Guide
 
-This guide explains how to set up and run the modular MEA electrophysiology pipeline on a local computer using Nextflow and Docker. No HPC account is required.
+This guide explains how to run the modular MEA electrophysiology pipeline on laptops, workstations, Linux servers and HPC clusters.
 
-Run all commands from the repository root unless otherwise specified.
+The scientific workflow remains the same across environments. Only the container runtime, executor and computing resources change.
+
+No modifications to the pipeline source code are required.
+
+## Choose your setup
+
+| Environment | Container runtime | Executor |
+|---|---|---|
+| macOS, Linux or Windows WSL2 workstation | Docker | Local |
+| Linux server without Docker | Apptainer | Local |
+| HPC cluster with Slurm | Apptainer | Slurm |
 
 ## Choose your workflow
 
 | Route | Starting input | Workflow |
 |---|---|---|
-| [Route 1](#route-1-run-the-complete-pipeline) | NWB | Run all five scientific stages |
-| [Route 2](#route-2-run-individual-stages) | NWB or previous stage output | Run individual stages |
+| [Route 1](#route-1-run-the-complete-pipeline) | NWB | Run all scientific stages |
+| [Route 2](#route-2-run-individual-stages) | NWB or previous stage bundle | Run individual stages |
 | [Route 3](#route-3-maxwell-hdf5-conversion) | Maxwell HDF5 | Convert to NWB and run scientific stages |
 
-New users can start with the [validated preprocessing test](#3-validated-preprocessing-test) before processing experimental data.
+New users should start with the synthetic preprocessing test before processing experimental data.
 
 ---
 
 ## 1. Prerequisites
-
-Install the following software:
 
 | Software | Requirement |
 |---|---|
 | Git | Repository and submodule installation |
 | Java | Java 17 or 21 |
 | Nextflow | 26.04.6 |
-| Docker | Docker Desktop or Docker Engine |
-| Python | Optional, required only for generating synthetic test data |
+| Docker or Apptainer | Container execution |
+| Slurm | Required only for Slurm execution |
+| Python | Optional, for generating synthetic test data and preparing container images |
 
-### Supported environments
+Apptainer 1.5.5 has been tested on Linux x86_64 with Slurm.
 
-| Operating system | Execution environment |
-|---|---|
-| macOS Apple Silicon | Docker Desktop with AMD64 emulation |
-| macOS Intel | Docker Desktop |
-| Linux | Docker Engine |
-| Windows | WSL2 with Docker Desktop integration |
+Python 3.9 and 3.12 have both been successfully used to generate the synthetic NWB fixture.
 
-On Windows, execute the commands from a WSL2 Linux terminal rather than PowerShell or Command Prompt.
+Windows users should execute commands through WSL2 with Docker integration.
 
-Installation references:
+### Check your environment
 
-- [Docker Desktop](https://docs.docker.com/desktop/)
-- [Nextflow installation](https://www.nextflow.io/docs/latest/install.html)
-- [Windows WSL2 integration](https://docs.docker.com/desktop/features/wsl/)
+```bash
+uname -sm
+git --version
 
-Follow the applicable Docker licensing requirements for your organization.
+for cmd in java nextflow docker apptainer singularity sbatch python3; do
+    command -v "$cmd" || echo "$cmd not available"
+done
+
+df -h .
+```
+
+On HPC systems, check available software modules before installing additional software:
+
+```bash
+module spider java
+module spider nextflow
+```
+
+If your system provides SingularityCE instead of Apptainer, use the corresponding site-supported Nextflow configuration.
 
 ### Computing resources
 
-The local Docker configuration defaults to:
+The default scientific configuration requests:
 
 | Resource | Default per task |
 |---|---|
@@ -57,88 +75,145 @@ The local Docker configuration defaults to:
 | Memory | 8 GB |
 | Runtime | 60 minutes |
 
-These settings can be overridden according to the recording size and available resources.
+These are starting defaults and may not be sufficient for experimental recordings.
 
-Container images, intermediate bundles and scientific outputs require substantial storage.
+Container images, intermediate data and cumulative stage bundles require substantial storage.
 
-The compressed base scientific image is approximately 7.2 GB, and the Kilosort4 image is approximately 6.95 GB. Extracted images require additional storage.
+The five scientific container images occupied approximately 28 GB in the tested Apptainer environment. Additional storage is required for image caches, temporary extraction, input data, work directories and published results.
 
-Plan for at least 40 GB of available storage as an initial allowance. Larger recordings and complete workflows may require considerably more.
-
-For large experimental datasets, consider [NERSC](README_NERSC.md) or [NRP](README_NRP.md).
+Use shared project or scratch storage on HPC systems.
 
 ---
 
 ## 2. Initial setup
 
-### Step 1: Verify installed software
-
-Open a terminal and run:
+### Step 1: Create a workspace
 
 ```bash
-uname -sm
-git --version
+export MEA_ROOT="$HOME/mea_local_test"
+export MEA_REPO="$MEA_ROOT/MEA-ephys-pipeline_UCD"
+
+mkdir -p "$MEA_ROOT"
+```
+
+On HPC, replace `MEA_ROOT` with an appropriate shared project or scratch directory if home storage is limited.
+
+### Step 2: Install Java if required
+
+If Java is already available:
+
+```bash
 java -version
-nextflow -version
-docker version
 ```
 
-Docker should display both Client and Server information.
+Prefer an existing Java module on HPC systems.
 
-If Docker Desktop is installed on macOS but the terminal cannot find the Docker executable, run:
+If Java is unavailable, Linux x86_64 users can install Java 21 without administrator privileges:
 
 ```bash
-export PATH="/Applications/Docker.app/Contents/Resources/bin:$PATH"
-docker version
+mkdir -p "$MEA_ROOT/tools/java21"
+
+curl -fsSL -o "$MEA_ROOT/tools/jdk21.tar.gz" \
+    "https://api.adoptium.net/v3/binary/latest/21/ga/linux/x64/jdk/hotspot/normal/eclipse"
+
+tar -xzf "$MEA_ROOT/tools/jdk21.tar.gz" \
+    -C "$MEA_ROOT/tools/java21" \
+    --strip-components=1
+
+export JAVA_HOME="$MEA_ROOT/tools/java21"
+export PATH="$JAVA_HOME/bin:$PATH"
+
+java -version
 ```
 
-This PATH adjustment applies to the current terminal session.
+Use a fresh installation directory. This installation example is specific to Linux x86_64.
 
-### Step 2: Install Nextflow
+### Step 3: Install Nextflow
 
-If Nextflow is not already installed:
+If Nextflow is not already available:
 
 ```bash
-mkdir -p "$HOME/.local/bin"
-cd "$HOME/.local/bin"
+mkdir -p "$MEA_ROOT/tools/bin"
+cd "$MEA_ROOT/tools/bin"
 
 curl -fsSL https://get.nextflow.io | NXF_VER=26.04.6 bash
 
-export PATH="$HOME/.local/bin:$PATH"
+export PATH="$MEA_ROOT/tools/bin:$PATH"
 ```
 
-Verify the installation:
-
-```bash
-nextflow -version
-```
-
-Use Nextflow 26.04.6 for this guide.
-
-Configure the runtime:
+Configure and verify the runtime:
 
 ```bash
 export NXF_VER=26.04.6
 export NXF_SYNTAX_PARSER=v1
+export NXF_HOME="$MEA_ROOT/.nextflow-home"
+
+nextflow -version
 ```
 
-### Step 3: Configure Docker
+Initialize Nextflow on an internet-enabled machine before submitting jobs to offline compute nodes.
 
-Check the resources available to Docker:
+### Step 4: Clone the repository
 
 ```bash
+cd "$MEA_ROOT"
+
+git clone -b feature/modular-ks4 --recurse-submodules \
+    https://github.com/Varda006/MEA-ephys-pipeline_UCD.git
+
+cd "$MEA_REPO"
+
+git rev-parse HEAD
+git submodule status --recursive
+```
+
+For an existing repository:
+
+```bash
+git submodule update --init --recursive
+```
+
+Record the repository commit used for each analysis.
+
+There is no need to install SpikeInterface, Kilosort4 or other scientific dependencies separately on the host. These are included in the pinned container images.
+
+### Step 5: Configure your container runtime
+
+Follow either the Docker or Apptainer setup below.
+
+All scientific workflow commands use the `MEA_STAGE_CONFIG` variable.
+
+#### Option A: Docker
+
+Verify Docker:
+
+```bash
+docker version
+
 docker info --format 'CPUs: {{.NCPU}} | Memory bytes: {{.MemTotal}}'
 ```
 
-Ensure Docker is running before launching the pipeline.
+Docker should report both Client and Server information.
 
-#### Apple Silicon users
+Select the existing Docker configuration:
 
-The pinned scientific base container is built for Linux AMD64.
+```bash
+export MEA_STAGE_CONFIG="$MEA_REPO/pipeline/nextflow_stage_docker.config"
+```
 
-Apple Silicon users can execute this container using Docker's AMD64 emulation.
+Docker retrieves the required pinned container images as needed.
 
-Test compatibility:
+##### Apple Silicon users
+
+If Docker Desktop is installed but the executable is unavailable:
+
+```bash
+export PATH="/Applications/Docker.app/Contents/Resources/bin:$PATH"
+```
+
+The scientific containers target Linux AMD64.
+
+Verify emulation:
 
 ```bash
 docker run --rm --platform linux/amd64 alpine uname -m
@@ -150,70 +225,346 @@ Expected output:
 x86_64
 ```
 
-Set the default container platform:
+Configure the default platform:
 
 ```bash
 export DOCKER_DEFAULT_PLATFORM=linux/amd64
 ```
 
-AMD64 emulation may increase processing time. Use CPU execution on macOS, as NVIDIA CUDA is not available through this configuration.
+AMD64 emulation may increase processing time.
 
-These environment variables must be restored when opening a new terminal session.
+Use CPU execution on macOS.
 
-### Step 4: Clone the repository
+#### Option B: Apptainer
 
-```bash
-mkdir -p "$HOME/mea_local_test"
-
-cd "$HOME/mea_local_test"
-
-git clone -b feature/modular-ks4 --recurse-submodules \
-    https://github.com/Varda006/MEA-ephys-pipeline_UCD.git
-
-cd MEA-ephys-pipeline_UCD
-```
-
-For an existing repository installation, initialize the required submodules:
+Apptainer is commonly used on Linux servers and HPC systems where Docker is unavailable.
 
 ```bash
-git submodule update --init --recursive
+apptainer --version
+
+export NXF_APPTAINER_CACHEDIR="$MEA_ROOT/containers"
+export APPTAINER_CACHEDIR="$MEA_ROOT/containers/.cache"
+
+mkdir -p "$NXF_APPTAINER_CACHEDIR"
+mkdir -p "$APPTAINER_CACHEDIR"
 ```
 
-The pipeline automatically retrieves the required pinned Docker images.
+The container directory must be accessible from all compute nodes.
 
-There is no need to manually install SpikeInterface, Kilosort4 or the scientific Python dependencies on the host computer.
+Use local temporary storage for container image extraction when permitted:
+
+```bash
+export APPTAINER_TMPDIR="$(mktemp -d "${TMPDIR:-/tmp}/mea-apptainer.XXXXXX")"
+
+df -h "$APPTAINER_TMPDIR" "$NXF_APPTAINER_CACHEDIR"
+```
+
+Building containers on network storage may be substantially slower than using local temporary storage.
+
+Check available disk space before pulling images.
+
+##### Prepare container images
+
+The pinned scientific container images are defined in:
+
+```text
+pipeline/container_images.json
+```
+
+| Container | Purpose |
+|---|---|
+| Base | Preprocessing and supporting processes |
+| Kilosort4 | Spike sorting |
+| Analysis | Downstream analysis |
+| NWB | NWB-related processes |
+| Export verifier | Final export verification |
+
+If compute nodes have internet access, Nextflow can retrieve images automatically.
+
+If compute nodes do not have internet access, prepare the images on a permitted internet-enabled login, transfer or build node before submitting jobs.
+
+From the repository root:
+
+```bash
+python3 -c 'import json,sys; print("\n".join(json.load(open(sys.argv[1])).values()))' \
+    "$MEA_REPO/pipeline/container_images.json" \
+    > "$MEA_ROOT/scientific-images.txt"
+
+while IFS= read -r ref; do
+    name="$(printf '%s' "$ref" | sed 's#[:/]#-#g').img"
+    image="$NXF_APPTAINER_CACHEDIR/$name"
+
+    if [ -s "$image" ]; then
+        apptainer inspect "$image" >/dev/null || {
+            echo "Invalid cached image: $image"
+            break
+        }
+    else
+        apptainer pull "$image" "docker://$ref" || break
+    fi
+done < "$MEA_ROOT/scientific-images.txt"
+```
+
+Verify that every required image was downloaded successfully.
+
+The naming convention above was used with Nextflow 26.04.6. If Nextflow requests a different cache filename, inspect its log before proceeding.
+
+The complete scientific image collection took approximately 30 minutes to prepare in one HPC test.
+
+This is a one-time preparation step. Images can be reused for subsequent runs.
+
+Native Maxwell conversion uses additional container images and a separate deployment configuration.
+
+##### Create an Apptainer execution configuration
+
+Create a user-specific configuration file outside the repository.
+
+For a standalone Linux server:
+
+```bash
+export MEA_EXECUTOR=local
+```
+
+For an HPC cluster with Slurm:
+
+```bash
+export MEA_EXECUTOR=slurm
+```
+
+Create the configuration:
+
+```bash
+export MEA_STAGE_CONFIG="$MEA_ROOT/mea_hpc.config"
+
+cat > "$MEA_STAGE_CONFIG" <<'GROOVY'
+includeConfig "${System.getenv('MEA_REPO')}/pipeline/nextflow_stage_docker.config"
+
+def e = { String k, String d = null ->
+    System.getenv(k) ?: d
+}
+
+def ex = e('MEA_EXECUTOR', 'local')
+
+params.executor = ex
+
+docker.enabled = false
+
+apptainer {
+    enabled = true
+    autoMounts = true
+    pullTimeout = '3 h'
+    cacheDir = e('NXF_APPTAINER_CACHEDIR')
+    runOptions = "--no-home --env HOME=/tmp,MPLBACKEND=Agg"
+    envWhitelist = [
+        'CO_CPUS',
+        'N_JOBS_EXT',
+        'OMP_NUM_THREADS',
+        'OPENBLAS_NUM_THREADS',
+        'MKL_NUM_THREADS',
+        'NUMBA_NUM_THREADS'
+    ]
+}
+
+process {
+    executor = ex
+
+    containerOptions = {
+        (task.process.endsWith('spikesort_kilosort4') &&
+         task_settings.torch_device == 'cuda') ? '--nv' : ''
+    }
+
+    if (ex == 'slurm') {
+        queue = {
+            (task.process.endsWith('spikesort_kilosort4') &&
+             task_settings.torch_device == 'cuda' &&
+             e('MEA_GPU_PARTITION')) ?
+             e('MEA_GPU_PARTITION') :
+             e('MEA_CPU_PARTITION')
+        }
+
+        clusterOptions = {
+            def options = []
+
+            if (e('MEA_SLURM_ACCOUNT')) {
+                options << "--account=${e('MEA_SLURM_ACCOUNT')}"
+            }
+
+            if (task.process.endsWith('spikesort_kilosort4') &&
+                task_settings.torch_device == 'cuda') {
+                options << "--gres=${e('MEA_GPU_GRES','gpu:1')}"
+            }
+
+            options.join(' ')
+        }
+    }
+}
+GROOVY
+```
+
+This configuration:
+
+- Reuses the existing scientific process configuration.
+- Replaces Docker with Apptainer.
+- Removes Docker-specific container options.
+- Supports local or Slurm execution.
+- Preserves scientific algorithms and validation checks.
+
+The configuration is based on the tested Apptainer and Slurm environment. Standalone local Apptainer and downstream CUDA execution require further validation.
+
+GPU allocation flags may need adjustment according to the site's scheduler configuration.
+
+Do not use this overlay for native Maxwell conversion, which has its own deployment interface.
+
+### Step 6: Configure Slurm if applicable
+
+Skip this step for local execution.
+
+Set your own cluster account and partition names:
+
+```bash
+export MEA_EXECUTOR=slurm
+
+export MEA_SLURM_ACCOUNT="YOUR_ACCOUNT"
+export MEA_CPU_PARTITION="YOUR_CPU_PARTITION"
+```
+
+For CUDA execution, configure the appropriate GPU partition and resource request:
+
+```bash
+export MEA_GPU_PARTITION="YOUR_GPU_PARTITION"
+export MEA_GPU_GRES="gpu:1"
+```
+
+Replace these example values with the settings provided by your computing facility.
+
+GPU settings are not required for CPU execution.
+
+If your site does not require an explicit account or partition, omit the corresponding options.
+
+If compute nodes do not have internet access, and Nextflow and container images have already been prepared:
+
+```bash
+export NXF_OFFLINE=true
+```
+
+### Step 7: Save your environment
+
+To avoid repeating the setup in each terminal, create a reusable environment file.
+
+Run the following in Bash after completing the applicable setup steps:
+
+```bash
+{
+    printf 'export MEA_ROOT=%q\n' "$MEA_ROOT"
+    printf 'export MEA_REPO=%q\n' "$MEA_REPO"
+    printf 'export MEA_STAGE_CONFIG=%q\n' "$MEA_STAGE_CONFIG"
+    printf 'export PATH=%q\n' "$PATH"
+
+    for key in JAVA_HOME NXF_VER NXF_HOME NXF_SYNTAX_PARSER \
+        DOCKER_DEFAULT_PLATFORM MEA_EXECUTOR \
+        NXF_APPTAINER_CACHEDIR APPTAINER_CACHEDIR \
+        MEA_SLURM_ACCOUNT MEA_CPU_PARTITION \
+        MEA_GPU_PARTITION MEA_GPU_GRES NXF_OFFLINE; do
+
+        if [[ -n "${!key:-}" ]]; then
+            printf 'export %s=%q\n' "$key" "${!key}"
+        fi
+    done
+} > "$MEA_ROOT/mea_env.sh"
+```
+
+In future sessions:
+
+```bash
+source "$MEA_ROOT/mea_env.sh"
+cd "$MEA_REPO"
+```
+
+Use the actual absolute path to `mea_env.sh` if `MEA_ROOT` is not yet defined.
+
+If Java is provided through a software module, include the corresponding module load command in your environment file.
+
+### Step 8: Submit workflows through Slurm
+
+Skip this step for local execution.
+
+If your computing facility permits job submission from compute nodes, run the Nextflow controller inside a small Slurm job rather than running a lengthy workflow directly on the login node.
+
+Create a reusable launcher:
+
+```bash
+cat > "$MEA_ROOT/launch_scientific.sh" <<'BASH'
+#!/usr/bin/env bash
+set -e
+
+source "$MEA_ROOT/mea_env.sh"
+
+cd "$MEA_REPO"
+
+exec nextflow "$@"
+BASH
+```
+
+For Slurm execution, replace the initial `nextflow` in any scientific workflow command below with:
+
+```bash
+sbatch \
+    --cpus-per-task=2 \
+    --mem=8G \
+    --time=1-00:00:00 \
+    --account="$MEA_SLURM_ACCOUNT" \
+    --partition="$MEA_CPU_PARTITION" \
+    --output="$MEA_ROOT/nextflow-%j.log" \
+    "$MEA_ROOT/launch_scientific.sh"
+```
+
+Keep the remaining Nextflow arguments unchanged.
+
+Adjust controller runtime according to the workflow size, queue times and site limits.
+
+The controller submits individual scientific processes as separate Slurm jobs.
+
+Use `-ansi-log false` after the Nextflow `run` command for readable batch logs.
+
+Monitor submitted jobs:
+
+```bash
+squeue -u "$USER"
+```
+
+A successfully submitted Slurm job does not indicate that the pipeline has completed.
 
 ---
 
 ## 3. Validated preprocessing test
 
-This optional test verifies the local installation using a small synthetic NWB recording.
+This optional test verifies the installation using a small synthetic NWB recording.
 
-It does not require experimental data.
+It has passed in both Docker and Apptainer with Slurm environments.
 
-### Step 1: Create a temporary Python environment
+### Step 1: Create a Python environment
 
 From the repository root:
 
 ```bash
-python3 -m venv "$HOME/mea_local_test/venv"
+python3 -m venv "$MEA_ROOT/venv"
 
-source "$HOME/mea_local_test/venv/bin/activate"
+source "$MEA_ROOT/venv/bin/activate"
 
 python -m pip install numpy pynwb
 ```
 
-This environment is only needed to generate the synthetic NWB file.
+This environment is only needed for generating the synthetic NWB recording.
 
-### Step 2: Generate a synthetic NWB recording
+Python 3.9 with NumPy 2.0.2 and PyNWB 3.1.3 was successfully tested on Linux HPC.
 
-The repository already contains an NWB test generator.
+### Step 2: Generate synthetic data
 
 ```bash
-mkdir -p "$HOME/mea_local_test/data"
+mkdir -p "$MEA_ROOT/data"
 
 python tests/create_identity_nwb.py \
-    "$HOME/mea_local_test/data/identity.nwb"
+    "$MEA_ROOT/data/identity.nwb"
 ```
 
 Expected output:
@@ -222,26 +573,22 @@ Expected output:
 VALIDATED_IDENTITY_FIXTURE .../identity.nwb (131251, 16)
 ```
 
-The generated recording contains:
-
 | Parameter | Value |
 |---|---|
 | Channels | 16 |
 | Sampling frequency | 10,000 Hz |
 | Samples per channel | 131,251 |
-| Recording duration | 13.13 seconds |
-| File size observed | Approximately 961 KB |
+| Duration | 13.13 seconds |
+| Observed file size | Approximately 961 KB |
 
-The generator expects a new output file. If the file already exists, reuse the existing recording or select a new test directory.
+This recording is intended for workflow validation, not realistic spike sorting validation.
 
-This fixture is intended for NWB compatibility and workflow validation, not realistic spike sorting validation.
+If the output file already exists, reuse it or choose a fresh test directory.
 
 ### Step 3: Configure test resources
 
-Create a small resource configuration outside the repository:
-
 ```bash
-cat > "$HOME/mea_local_test/resources.json" <<'EOF'
+cat > "$MEA_ROOT/resources.json" <<'EOF'
 {
   "process_resources": {
     "job_dispatch": {
@@ -261,37 +608,61 @@ cat > "$HOME/mea_local_test/resources.json" <<'EOF'
 EOF
 ```
 
-These resource requests were successfully used for the small synthetic preprocessing test. They do not establish the resource requirements for experimental recordings.
+These resource requests are intended for the small synthetic fixture.
 
 ### Step 4: Run preprocessing
 
+For local execution:
+
 ```bash
-nextflow -C pipeline/nextflow_stage_docker.config \
+nextflow -C "$MEA_STAGE_CONFIG" \
     run pipeline/main_stages.nf \
-    -params-file "$HOME/mea_local_test/resources.json" \
+    -params-file "$MEA_ROOT/resources.json" \
     --stage preprocessing \
     --unit_id local_test \
-    --ecephys_path "$HOME/mea_local_test/data" \
-    --results_path "$HOME/mea_local_test/results" \
+    --ecephys_path "$MEA_ROOT/data" \
+    --results_path "$MEA_ROOT/results" \
     --preprocessing_args="--motion skip --denoising cmr --min-duration-for-preprocessing 5 --no-remove-bad-channels --no-remove-out-channels" \
     --n_jobs 1 \
-    -work-dir "$HOME/mea_local_test/work"
+    -work-dir "$MEA_ROOT/work"
 ```
 
-The first execution automatically downloads the required Docker image.
+For Slurm execution:
 
-For this synthetic test:
+```bash
+sbatch \
+    --cpus-per-task=2 \
+    --mem=8G \
+    --time=02:00:00 \
+    --account="$MEA_SLURM_ACCOUNT" \
+    --partition="$MEA_CPU_PARTITION" \
+    --output="$MEA_ROOT/nextflow-%j.log" \
+    "$MEA_ROOT/launch_scientific.sh" \
+    -C "$MEA_STAGE_CONFIG" \
+    run pipeline/main_stages.nf \
+    -ansi-log false \
+    -params-file "$MEA_ROOT/resources.json" \
+    --stage preprocessing \
+    --unit_id local_test \
+    --ecephys_path "$MEA_ROOT/data" \
+    --results_path "$MEA_ROOT/results" \
+    --preprocessing_args="--motion skip --denoising cmr --min-duration-for-preprocessing 5 --no-remove-bad-channels --no-remove-out-channels" \
+    --n_jobs 1 \
+    -work-dir "$MEA_ROOT/work"
+```
+
+For this synthetic test only:
 
 - Motion correction is disabled.
 - Common median referencing is selected.
-- Minimum recording duration is reduced from 120 seconds to 5 seconds.
+- Minimum duration is reduced to 5 seconds.
 - Bad channel and outside channel removal are disabled.
 
-These adjustments are specific to the synthetic recording and should not automatically be applied to experimental data.
+Do not automatically apply these settings to experimental recordings.
 
 ### Step 5: Verify successful execution
 
-The following processes should complete successfully:
+The following processes should complete:
 
 ```text
 MEA_PREPROCESSING:job_dispatch
@@ -305,10 +676,10 @@ Verified preprocessing unit local_test
 Check the published bundle:
 
 ```bash
-ls -lh "$HOME/mea_local_test/results/preprocessing/bundles/local_test.prepared/"
+ls -lh "$MEA_ROOT/results/preprocessing/bundles/local_test.prepared/"
 ```
 
-Expected output structure:
+Expected structure:
 
 ```text
 local_test.prepared/
@@ -318,16 +689,14 @@ local_test.prepared/
 
 Preserve the complete bundle directory.
 
-Successful execution confirms that Nextflow, Docker, NWB reading, preprocessing and portable bundle verification are working.
-
 ---
 
 ## 4. Prepare experimental data
 
-Create a separate project directory for experimental recordings.
+Create a separate project for experimental recordings.
 
 ```bash
-export PROJECT_DIR="$HOME/mea_experiment"
+export PROJECT_DIR="$MEA_ROOT/experiments/recording_01"
 export UNIT_ID="recording_01"
 
 mkdir -p "$PROJECT_DIR/data" \
@@ -335,29 +704,21 @@ mkdir -p "$PROJECT_DIR/data" \
     "$PROJECT_DIR/work"
 ```
 
-Copy your NWB recording into the input directory:
+Copy your recording:
 
 ```bash
 cp /absolute/path/to/your_recording.nwb "$PROJECT_DIR/data/"
 ```
 
-Replace the example path with your actual recording location.
+Replace the example path with the actual recording location.
 
-For NWB sessions requiring companion files, preserve the complete input session and its required files.
-
-Your project directory will have the following structure:
-
-```text
-mea_experiment/
-├── data/
-│   └── your_recording.nwb
-├── results/
-└── work/
-```
+For sessions with companion files, preserve the complete input session.
 
 Use a distinct unit ID for each independent recording session.
 
-The following workflow routes use the maintained repository interfaces. Full local execution beyond the small preprocessing test requires further validation.
+Configure appropriate resources using Section 5 before running experimental data.
+
+The following scientific commands are shared across execution environments. For Slurm, use the submission method in Section 2.
 
 ---
 
@@ -382,7 +743,7 @@ Final NWB export
 Run:
 
 ```bash
-nextflow -C pipeline/nextflow_stage_docker.config \
+nextflow -C "$MEA_STAGE_CONFIG" \
     run pipeline/main_stages.nf \
     --stage all \
     --unit_id "$UNIT_ID" \
@@ -393,48 +754,44 @@ nextflow -C pipeline/nextflow_stage_docker.config \
     -work-dir "$PROJECT_DIR/work"
 ```
 
-This executes all five scientific stages, with intermediate outputs verified before being passed to subsequent stages.
-
-The example uses the existing no-motion Kilosort4 settings. Review these settings according to your experimental requirements.
-
-Final output:
+For experimental resource settings, add:
 
 ```text
-$PROJECT_DIR/results/export/bundles/<UNIT_ID>.exported/
+-params-file /absolute/path/to/resources.json
 ```
 
-CPU execution is appropriate for small tests.
+This executes all five scientific stages, verifying intermediate bundles before subsequent stages.
 
-For CUDA execution on a supported NVIDIA system, use:
+Review the example no-motion Kilosort4 settings according to your experimental requirements.
+
+For CUDA execution on a supported NVIDIA system:
 
 ```text
 --torch_device cuda
 ```
 
-GPU execution requires an appropriately configured NVIDIA container runtime and separate validation.
+CUDA execution requires appropriate container GPU access and computing resources.
+
+Final output:
+
+```text
+results/export/bundles/<UNIT_ID>.exported/
+```
 
 ---
 
 ## Route 2: Run individual stages
 
-Each scientific stage can be executed independently.
+Individual execution allows users to inspect intermediate results, manage resources independently and run only the required stages.
 
-This is useful when users want to:
-
-- Inspect intermediate results.
-- Run only the required stages.
-- Continue from a previously completed stage.
-- Troubleshoot a particular stage.
-- Manage computing resources separately.
-
-Wait for each required preceding stage to complete successfully before starting the next stage.
+Wait for each required stage to complete before starting the next stage.
 
 ### Stage 1: Preprocessing
 
 Performs recording identification, filtering, denoising and prepared recording verification.
 
 ```bash
-nextflow -C pipeline/nextflow_stage_docker.config \
+nextflow -C "$MEA_STAGE_CONFIG" \
     run pipeline/main_stages.nf \
     --stage preprocessing \
     --unit_id "$UNIT_ID" \
@@ -443,22 +800,16 @@ nextflow -C pipeline/nextflow_stage_docker.config \
     -work-dir "$PROJECT_DIR/work"
 ```
 
-Input:
-
-```text
-$PROJECT_DIR/data/
-```
-
 Output:
 
 ```text
-$PROJECT_DIR/results/preprocessing/bundles/<UNIT_ID>.prepared/
+results/preprocessing/bundles/<UNIT_ID>.prepared/
 ```
 
 ### Stage 2: Kilosort4 spike sorting
 
 ```bash
-nextflow -C pipeline/nextflow_stage_docker.config \
+nextflow -C "$MEA_STAGE_CONFIG" \
     run pipeline/main_stages.nf \
     --stage sorting \
     --unit_id "$UNIT_ID" \
@@ -472,7 +823,7 @@ nextflow -C pipeline/nextflow_stage_docker.config \
 Output:
 
 ```text
-$PROJECT_DIR/results/sorting/bundles/<UNIT_ID>.sorted/
+results/sorting/bundles/<UNIT_ID>.sorted/
 ```
 
 ### Stage 3: Analysis
@@ -486,7 +837,7 @@ Performs:
 - Results collection
 
 ```bash
-nextflow -C pipeline/nextflow_stage_docker.config \
+nextflow -C "$MEA_STAGE_CONFIG" \
     run pipeline/main_stages.nf \
     --stage analysis \
     --unit_id "$UNIT_ID" \
@@ -498,7 +849,7 @@ nextflow -C pipeline/nextflow_stage_docker.config \
 Output:
 
 ```text
-$PROJECT_DIR/results/analysis/bundles/<UNIT_ID>.analyzed/
+results/analysis/bundles/<UNIT_ID>.analyzed/
 ```
 
 ### Stage 4: Reporting
@@ -506,7 +857,7 @@ $PROJECT_DIR/results/analysis/bundles/<UNIT_ID>.analyzed/
 Performs report generation and burst detection.
 
 ```bash
-nextflow -C pipeline/nextflow_stage_docker.config \
+nextflow -C "$MEA_STAGE_CONFIG" \
     run pipeline/main_stages.nf \
     --stage reporting \
     --unit_id "$UNIT_ID" \
@@ -518,15 +869,15 @@ nextflow -C pipeline/nextflow_stage_docker.config \
 Output:
 
 ```text
-$PROJECT_DIR/results/reporting/bundles/<UNIT_ID>.reported/
+results/reporting/bundles/<UNIT_ID>.reported/
 ```
 
 ### Stage 5: Final NWB export
 
-Generates the final derived NWB outputs.
+Generates the raw/LFP and units NWB outputs.
 
 ```bash
-nextflow -C pipeline/nextflow_stage_docker.config \
+nextflow -C "$MEA_STAGE_CONFIG" \
     run pipeline/main_stages.nf \
     --stage export \
     --unit_id "$UNIT_ID" \
@@ -538,7 +889,7 @@ nextflow -C pipeline/nextflow_stage_docker.config \
 Output:
 
 ```text
-$PROJECT_DIR/results/export/bundles/<UNIT_ID>.exported/
+results/export/bundles/<UNIT_ID>.exported/
 ```
 
 Within the final bundle:
@@ -548,11 +899,11 @@ data/ecephys_session/
 data/derived-nwb/
 ```
 
-The original NWB recordings and derived NWB outputs are retained separately.
+Original NWB recordings and derived NWB outputs are retained separately.
 
 ### Quick reference
 
-| Stage | Required input | Output bundle |
+| Stage | Input | Output |
 |---|---|---|
 | Preprocessing | NWB session | `.prepared` |
 | Sorting | Prepared bundle | `.sorted` |
@@ -560,9 +911,9 @@ The original NWB recordings and derived NWB outputs are retained separately.
 | Reporting | Analyzed bundle | `.reported` |
 | Export | Reported bundle | `.exported` |
 
-Keep the unit ID consistent with the input bundle.
+Keep the unit ID consistent and preserve complete bundle directories.
 
-For multiple recordings and advanced settings, refer to [Scientific stages](docs/SCIENTIFIC_STAGES.md).
+For advanced settings and multiple recordings, refer to [Scientific stages](docs/SCIENTIFIC_STAGES.md).
 
 ---
 
@@ -570,7 +921,7 @@ For multiple recordings and advanced settings, refer to [Scientific stages](docs
 
 **Input:** Raw Maxwell HDF5 recording
 
-The maintained conversion workflow supports MaxOne and MaxTwo recordings.
+The converter supports MaxOne and MaxTwo recordings.
 
 ```text
 Raw Maxwell HDF5
@@ -579,27 +930,21 @@ NWB conversion
   ↓
 Verified converted recording
   ↓
-Preprocessing
-  ↓
-Kilosort4 spike sorting
-  ↓
-Analysis
-  ↓
-Reporting
+Scientific stages
   ↓
 Final NWB export
 ```
 
-Users can perform conversion independently or continue with the scientific stages.
+Conversion requires Nextflow 26.04.6 and uses a separate deployment configuration and pinned container images.
 
-Conversion requires Nextflow 26.04.6 and uses its own pinned Docker images and native resource policy.
+The following conversion command uses Docker. Generic Apptainer and Slurm deployment of the native converter requires further validation.
 
-Local Maxwell conversion has not yet been validated on the test Mac.
+For NERSC execution, refer to [README_NERSC.md](README_NERSC.md).
 
 ### Step 1: Prepare your project
 
 ```bash
-export PROJECT_DIR="$HOME/mea_maxwell"
+export PROJECT_DIR="$MEA_ROOT/experiments/maxwell_01"
 export UNIT_ID="recording_01"
 export CONVERSION_DIR="$PROJECT_DIR/conversion"
 
@@ -611,38 +956,25 @@ mkdir -p "$PROJECT_DIR/data" \
 cp /absolute/path/to/data.raw.h5 "$PROJECT_DIR/data/"
 ```
 
-Project structure:
-
-```text
-mea_maxwell/
-├── data/
-│   └── data.raw.h5
-├── conversion/
-│   ├── config/
-│   └── results/
-├── results/
-└── work/
-```
-
-Conversion and scientific workflow outputs are kept separate.
-
 ### Step 2: Prepare conversion configuration files
 
-The existing conversion interface uses three JSON configuration files.
+The conversion interface uses three JSON files:
 
 | File | Purpose |
 |---|---|
-| recordings.json | Raw recording locations and device formats |
-| unit-bindings.json | Recording or well selection and unit identifiers |
+| recordings.json | Raw recording locations and formats |
+| unit-bindings.json | Recording selection and unit identifiers |
 | conversion.json | Conversion settings and output locations |
 
-Create these files inside:
+Create the files inside:
 
 ```text
 $CONVERSION_DIR/config/
 ```
 
-Use the actual absolute paths on your computer. Shell variables such as `$HOME` and `$PROJECT_DIR` are not expanded automatically inside JSON files.
+Replace example paths with actual absolute paths.
+
+Shell variables are not automatically expanded inside JSON files.
 
 #### recordings.json
 
@@ -669,11 +1001,11 @@ Use the actual absolute paths on your computer. Shell variables such as `$HOME` 
 ]
 ```
 
-For MaxOne recordings, use `recording` as the unit name.
+For MaxOne, use `recording`.
 
-For MaxTwo recordings, use the appropriate `maxtwo` format and selected well names, such as `well002`.
+For MaxTwo, use the appropriate `maxtwo` format and selected well names, such as `well002`.
 
-The input URI must match between the two configuration files.
+The input URI must match between the two files.
 
 #### conversion.json
 
@@ -688,18 +1020,11 @@ The input URI must match between the two configuration files.
 }
 ```
 
-An empty `settings` object preserves the converter's default behavior.
+An empty `settings` object preserves the converter defaults.
 
 The output directory must already exist.
 
-For complete input definitions, multiple recordings, MaxTwo well selection and advanced settings, refer to:
-
-- [Maxwell conversion documentation](docs/MAXWELL_CONVERSION.md)
-- [Converter source](docs/CONVERTER_SOURCE.md)
-
 ### Step 3: Run Maxwell conversion
-
-From the repository root:
 
 ```bash
 nextflow -C pipeline/nextflow_conversion.config \
@@ -710,8 +1035,6 @@ nextflow -C pipeline/nextflow_conversion.config \
     -work-dir "$CONVERSION_DIR/work"
 ```
 
-The workflow performs recording discovery, preparation, conversion, artifact publication and verification.
-
 Successful conversion emits:
 
 ```text
@@ -720,30 +1043,26 @@ NATIVE_ARTIFACTS
 BRIDGE_COMPLETION
 ```
 
-### Step 4: Locate converted recordings
-
 Converted units are published under:
 
 ```text
-$CONVERSION_DIR/results/bridge/<RUN_ID>/convert/units/<UNIT_ID>/
+conversion/results/bridge/<RUN_ID>/convert/units/<UNIT_ID>/
 ```
-
-The conversion output includes the NWB file, declared companion files, validation information and conversion provenance.
 
 A completed conversion also produces:
 
 ```text
-$CONVERSION_DIR/results/bridge/<RUN_ID>/convert/units.json
+conversion/results/bridge/<RUN_ID>/convert/units.json
 ```
 
-Preserve the complete converted unit rather than copying only the NWB file.
+Preserve the NWB file, companion files, validation information and conversion provenance together.
 
-### Step 5: Continue with preprocessing
+### Step 4: Continue with preprocessing
 
-Use the generated `units.json` file to preserve the conversion provenance and unit metadata.
+Use the generated `units.json` file to preserve unit metadata and conversion provenance.
 
 ```bash
-nextflow -C pipeline/nextflow_stage_docker.config \
+nextflow -C "$MEA_STAGE_CONFIG" \
     run pipeline/main_stages.nf \
     --stage preprocessing \
     --units_file "$CONVERSION_DIR/results/bridge/$UNIT_ID/convert/units.json" \
@@ -751,16 +1070,12 @@ nextflow -C pipeline/nextflow_stage_docker.config \
     -work-dir "$PROJECT_DIR/work"
 ```
 
-This example assumes that `run_id` and `UNIT_ID` are identical. If they differ, use the actual conversion run ID in the path.
-
 Continue with the remaining scientific stages using Route 2.
 
-### Run all scientific stages after conversion
-
-Alternatively:
+Alternatively, run all scientific stages:
 
 ```bash
-nextflow -C pipeline/nextflow_stage_docker.config \
+nextflow -C "$MEA_STAGE_CONFIG" \
     run pipeline/main_stages.nf \
     --stage all \
     --units_file "$CONVERSION_DIR/results/bridge/$UNIT_ID/convert/units.json" \
@@ -770,23 +1085,26 @@ nextflow -C pipeline/nextflow_stage_docker.config \
     -work-dir "$PROJECT_DIR/work"
 ```
 
-For conversion and all scientific stages in a single Nextflow graph, refer to [Full workflow](docs/FULL_WORKFLOW.md).
+These examples assume `run_id` and `UNIT_ID` are identical.
 
-Use the current converter library path:
+If they differ, use the actual conversion run ID in the path.
 
-```text
-pipeline/components/maxwell-native/lib
-```
+For conversion and scientific stages in a single Nextflow graph, refer to [Full workflow](docs/FULL_WORKFLOW.md).
 
-The combined local workflow requires further validation.
+Additional conversion documentation:
+
+- [Maxwell conversion](docs/MAXWELL_CONVERSION.md)
+- [Converter source](docs/CONVERTER_SOURCE.md)
 
 ---
 
 ## 5. Configure computing resources
 
-The default Docker configuration can be overridden without modifying pipeline source code.
+Computing resources can be adjusted without modifying the pipeline source code.
 
-For example, create a `resources.json` file:
+Create a `resources.json` file outside the repository.
+
+Example:
 
 ```json
 {
@@ -806,34 +1124,86 @@ For example, create a `resources.json` file:
     "bundle_stage": {
       "cpus": 4,
       "memory": "16 GB",
-      "time": "180 min"
+      "time": "3 h"
+    },
+    "verify_stage": {
+      "cpus": 4,
+      "memory": "16 GB",
+      "time": "3 h"
     }
   }
 }
 ```
 
-These are illustrative settings, not validated resource recommendations. Adjust them to match available Docker resources and experimental recording requirements.
+These values are illustrative and are not validated production resource recommendations.
 
-Add the following option to the Nextflow command:
+Adjust them according to recording duration, channel count, available memory and computing facility limits.
+
+Add the following argument to your Nextflow command:
 
 ```text
 -params-file /absolute/path/to/resources.json
 ```
 
-The two parameter file interfaces serve different purposes:
+### Deployment and scientific parameters
 
 | Option | Purpose |
 |---|---|
 | `-params-file` | Nextflow deployment and resource settings |
 | `--params_file` | Scientific capsule parameters |
 
-The `bundle_stage` resource configuration controls packaging and verification resources.
+### CPU utilization
 
-For additional configuration options, see [Process settings](docs/MODULAR_PROCESSES.md).
+The default scientific configuration uses:
+
+```text
+params.n_jobs = 2
+```
+
+For local execution, adjust `--n_jobs` according to the allocated computing resources.
+
+For Slurm execution, configure both the Nextflow process executor and `params.executor` as `slurm`.
+
+The pipeline also uses the allocated task CPUs to configure worker and thread settings, including `CO_CPUS`.
+
+Packaging and verification can parallelize independent recording fingerprints. However, some individual operations remain single-threaded.
+
+Allocating additional CPUs does not guarantee proportional performance improvement.
+
+### Storage requirements
+
+Allow sufficient storage for:
+
+- Container images and download caches
+- Original input recordings
+- Preprocessing and intermediate data
+- Portable stage bundles
+- Final NWB exports
+
+Intermediate stage bundles retain dependencies from previous stages. Total storage requirements may therefore be several times the original recording size.
+
+For more configuration options, refer to [Process settings](docs/MODULAR_PROCESSES.md).
 
 ---
 
 ## 6. Troubleshooting
+
+### Java or Nextflow not found
+
+Source your saved environment file:
+
+```bash
+source "$MEA_ROOT/mea_env.sh"
+```
+
+Verify:
+
+```bash
+java -version
+nextflow -version
+```
+
+If using software modules, load the appropriate modules.
 
 ### Docker command not found
 
@@ -845,73 +1215,99 @@ export PATH="/Applications/Docker.app/Contents/Resources/bin:$PATH"
 
 ### Docker daemon not running
 
-Open Docker Desktop and confirm that the Docker engine is running.
+Confirm that Docker Desktop or Docker Engine is running.
 
 ```bash
 docker version
 ```
 
-Both Client and Server information should be available.
+### Container pull fails on HPC
 
-### Container architecture mismatch
+Some computing facilities do not allow internet access from compute nodes.
 
-For Apple Silicon:
+Prepare all required container images and input recordings on a permitted internet-enabled node before submitting the workflow.
 
-```bash
-export DOCKER_DEFAULT_PLATFORM=linux/amd64
-```
-
-Verify emulation:
-
-```bash
-docker run --rm --platform linux/amd64 alpine uname -m
-```
+Ensure that the container cache is accessible from compute nodes.
 
 ### Insufficient disk space
 
-Check Docker storage:
-
-```bash
-docker system df
-```
-
-On macOS:
-
-```bash
-df -h /System/Volumes/Data
-```
-
-On Linux or WSL2:
+Check the available space:
 
 ```bash
 df -h .
 ```
 
-Container images are stored locally and reused across subsequent executions.
-
-Large recordings can require significant additional storage for intermediate and cumulative bundles.
-
-### Insufficient memory
-
-Check Docker's available memory:
+For Docker:
 
 ```bash
-docker info --format 'CPUs: {{.NCPU}} | Memory bytes: {{.MemTotal}}'
+docker system df
 ```
 
-Adjust Docker Desktop resource allocations or the Nextflow process resource settings as appropriate.
+For Apptainer:
+
+```bash
+df -h "$NXF_APPTAINER_CACHEDIR"
+```
+
+Check storage quotas where applicable.
+
+### Insufficient memory or runtime
+
+Inspect the failed process and adjust its resource settings.
+
+Larger recordings may require longer time limits for `bundle_stage` and `verify_stage`.
+
+Do not disable scientific integrity checks to resolve resource or runtime issues.
 
 ### Recording too short
 
 The default minimum preprocessing duration is 120 seconds.
 
-For scientifically justified short-recording tests, adjust the minimum duration explicitly.
+The synthetic test explicitly reduces this to 5 seconds.
 
-The synthetic test in this guide uses:
+Only change scientific parameters when appropriate for the recording and experimental objectives.
 
-```text
---min-duration-for-preprocessing 5
+### Packaging takes longer than preprocessing
+
+Each scientific stage produces a portable, verified bundle.
+
+Packaging includes:
+
+- Collecting required files and dependencies.
+- Calculating file checksums.
+- Calculating scientific fingerprints of recording representations.
+- Comparing original and packaged recording identities.
+- Verifying the resulting bundle.
+
+Some recording representations are evaluated when their samples are accessed.
+
+Packaging may therefore require repeated recording access and additional computation.
+
+Performance optimization of these operations is under investigation.
+
+For Slurm jobs:
+
+```bash
+squeue -u "$USER"
 ```
+
+Inspect the relevant task:
+
+```bash
+sacct -j JOB_ID \
+    --format=JobID,JobName,State,Elapsed,ExitCode
+```
+
+For a running task, where supported:
+
+```bash
+sstat -j JOB_ID.batch \
+    --format=AveCPU,MaxDiskRead,MaxRSS
+```
+
+Replace `JOB_ID` with the actual Slurm task ID.
+
+CPU activity alone does not indicate how close a task is to completion.
 
 ### Resume an interrupted workflow
 
@@ -921,7 +1317,7 @@ Repeat the original Nextflow command with:
 -resume
 ```
 
-Preserve the original working directory, input data and Nextflow cache.
+Preserve the original work directory, Nextflow cache, inputs and complete published bundles.
 
 ### Inspect failed tasks
 
@@ -934,68 +1330,98 @@ Review:
 .command.run
 ```
 
-Task-specific files are available inside the corresponding Nextflow work directory.
+Task-specific files are located in the corresponding Nextflow work directory.
 
-A completed scientific task does not necessarily mean the stage has successfully completed. Check the final bundle verification message and published output.
+A completed scientific process does not necessarily mean that the entire stage has completed.
 
-Bundle packaging and integrity verification may require substantial processing time for large recordings.
+Confirm the final bundle verification and published output.
+
+### Generate execution reports
+
+Add the following options to the Nextflow launch:
+
+```bash
+-with-trace "$PROJECT_DIR/trace.txt" \
+-with-report "$PROJECT_DIR/report.html" \
+-with-timeline "$PROJECT_DIR/timeline.html"
+```
+
+Use distinct report filenames for separate runs.
 
 ---
 
-## 7. Local validation status
+## 7. Validation status
 
-Local validation was performed on December 9, 2026.
+Validation performed on December 9, 2026.
 
-### Tested environment
+### Tested environments
 
-| Component | Configuration |
-|---|---|
-| Computer | Apple Silicon MacBook Air |
-| Architecture | ARM64 with AMD64 container emulation |
-| Physical RAM | 8 GiB |
-| Docker available RAM | Approximately 3.82 GiB |
-| Docker available CPUs | 8 |
-| Docker Desktop | 4.102.0 |
-| Java | OpenJDK 21 |
-| Nextflow | 26.04.6 |
-| Python | 3.12.0 |
-| SpikeInterface | 0.103.2 |
-| PyNWB | 4.2.0 |
-| NumPy | 2.5.5 |
-| Nextflow script revision | c7920f9a82 |
+| Component | Local workstation | Linux HPC |
+|---|---|---|
+| Architecture | Apple Silicon with AMD64 emulation | x86_64 |
+| Container runtime | Docker Desktop | Apptainer 1.5.5 |
+| Executor | Local | Slurm |
+| Java | 21 | Temurin 21 |
+| Nextflow | 26.04.6 | 26.04.6 |
+| Fixture Python | 3.12 | 3.9 |
+| NumPy | 2.5.5 | 2.0.2 |
+| PyNWB | 4.2.0 | 3.1.3 |
 
 ### Validation results
 
-| Component | Status |
-|---|---|
-| Docker installation and execution | Passed |
-| AMD64 emulation | Passed |
-| Scientific base container | Passed |
-| SpikeInterface import | Passed |
-| Synthetic NWB generation | Passed |
-| NWB schema validation | Passed |
-| Local NWB access from Docker | Passed |
-| Job dispatch | Passed |
-| Dispatch bundle packaging | Passed |
-| Scientific preprocessing | Passed |
-| Prepared bundle verification | Passed |
-| Prepared bundle publication | Passed |
-| Independent Kilosort4 sorting | Pending local validation |
-| Independent analysis | Pending local validation |
-| Independent reporting | Pending local validation |
-| Independent NWB export | Pending local validation |
-| Complete scientific workflow | Pending local validation |
-| Maxwell HDF5 conversion | Pending local validation |
-| Linux and Windows execution | Not retested in this validation |
-| CUDA execution | Not tested locally |
+| Component | Docker workstation | Apptainer + Slurm |
+|---|---|---|
+| Environment setup | Passed | Passed |
+| Container execution | Passed | Passed |
+| Synthetic NWB generation | Passed | Passed |
+| Synthetic job dispatch | Passed | Passed |
+| Synthetic preprocessing | Passed | Passed |
+| Synthetic bundle verification | Passed | Passed |
+| Synthetic bundle publication | Passed | Passed |
+| Experimental scientific preprocessing | Not tested | Completed |
+| Experimental prepared bundle | Not tested | Validation ongoing |
+| Kilosort4 sorting | Pending | Pending |
+| Analysis | Pending | Pending |
+| Reporting | Pending | Pending |
+| NWB export | Pending | Pending |
+| Complete scientific workflow | Pending | Pending |
+| Native Maxwell conversion | Pending | Pending |
+| CUDA execution | Not tested | Pending |
 
-The successfully verified preprocessing workflow completed all four Nextflow processes and published the prepared bundle containing `bundle.json` and `data/`.
+The experimental Linux HPC test used a 300-second, 1,002-channel Maxwell NWB recording.
 
-No modifications to the production pipeline or Docker images were required.
+Scientific preprocessing completed successfully in approximately 2 minutes and 31 seconds.
 
-Additional local container downloads were deferred because approximately 15 GiB of storage remained available on the test computer.
+Prepared bundle verification and downstream validation are ongoing.
 
-This validation establishes successful local preprocessing with a small synthetic NWB recording. It does not establish complete workflow compatibility, realistic spike sorting accuracy or production resource requirements.
+The synthetic preprocessing test establishes successful workflow execution in both tested environments. It does not establish production resource requirements or complete workflow performance.
+
+Native Maxwell conversion has been validated separately on NERSC.
+
+No modifications to the production pipeline or scientific validation checks were required for these tests.
+
+---
+
+## 8. Adding custom analysis blocks
+
+The modular pipeline supports user-defined analysis blocks.
+
+Researchers can create their own analysis capsules, define inputs and outputs, configure computing resources and connect the new process to an existing workflow.
+
+Example applications include:
+
+- Custom quality metrics
+- Network connectivity analysis
+- Additional burst analysis
+- Specialized visualizations
+- Lab-specific downstream processing
+
+Refer to:
+
+- [Adding a custom analysis block](docs/ADDING_CUSTOM_BLOCK.md)
+- [Example custom block](capsules/example_custom_block/)
+
+The existing custom block documentation describes integration with the original workflow. Integration instructions for the named scientific stages require further extension.
 
 ---
 
@@ -1008,5 +1434,7 @@ This validation establishes successful local preprocessing with a small syntheti
 - [Process settings and resources](docs/MODULAR_PROCESSES.md)
 - [Portable dependency bundles](docs/PORTABLE_BUNDLES.md)
 - [Runtime images](containers/README.md)
+- [Adding custom blocks](docs/ADDING_CUSTOM_BLOCK.md)
 - [NERSC execution](README_NERSC.md)
 - [NRP execution](README_NRP.md)
+
